@@ -366,12 +366,35 @@ def match(report):
             )
 
 
+def valid_item_id(value):
+    if not isinstance(value, str):
+        return False
+
+    value = value.strip()
+
+    if not value or value.upper() in {"N/A", "NA"}:
+        return False
+
+    if len(value) > 30 or any(char.isspace() for char in value):
+        return False
+
+    return True
+
+
+def item_id_exists(item_id):
+    with database() as c:
+        return c.execute(
+            "SELECT 1 FROM items WHERE item_id=?",
+            (item_id,),
+        ).fetchone() is not None
+
+
 def valid_text_fields(record, keys):
     return all(
-        isinstance(record.get(key), str) and record[key].strip()
+        isinstance(record.get(key), str)
+        and record[key].strip()
         for key in keys
     )
-
 
 def valid_date(value):
     try:
@@ -1014,13 +1037,15 @@ def add():
         )
         if not valid_text_fields(record, text_keys):
             flash("Complete all fields.", "error")
+        elif not valid_item_id(record["item_id"]):
+            flash("Item ID is required and cannot be N/A.", "error")
         elif record["status"] not in VALID_STATUSES:
             flash("Invalid item status.", "error")
         elif not valid_date(record["date_reported"]):
             flash("Date reported must use YYYY-MM-DD format.", "error")
         elif len(record["item_id"]) > 30 or len(record["description"]) > 2000:
             flash("Item ID or description is too long.", "error")
-        elif items.search(record["item_id"]):
+        elif item_id_exists(record["item_id"]):
             flash("Item ID already exists.", "error")
         else:
             try:
@@ -1055,6 +1080,12 @@ def add():
                             record["image_path"],
                         ),
                     )
+            except sqlite3.IntegrityError:
+                remove_item_image(record["image_path"])
+                if item_id_exists(record["item_id"]):
+                    flash("Item ID already exists.", "error")
+                    return render_template("add.html")
+                raise
             except Exception:
                 remove_item_image(record["image_path"])
                 raise
@@ -1156,7 +1187,7 @@ def delete(iid):
         return redirect(url_for("admin") + "#claims")
     delete_item(iid)
     flash("Deleted.", "success")
-    return redirect(url_for("index"))
+    return redirect(url_for("admin") + "#reports")
 
 
 @app.route("/notifications")

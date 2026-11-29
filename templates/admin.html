@@ -165,6 +165,10 @@
                       <button class="btn-secondary" type="submit">Mark as claimed</button>
                     </form>
                   {% endif %}
+                  <form method="post" action="{{ url_for('delete', iid=r['item_id']) }}" style="margin:8px 0 0" onsubmit="return confirm('Delete this report? This cannot be undone.')">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <button class="btn-danger" type="submit">Delete report</button>
+                  </form>
                 </td>
               </tr>
             {% else %}

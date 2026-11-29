@@ -539,6 +539,27 @@ class ApplicationTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 302)
         self.assertIsNone(application.items.search("ITEM001"))
+
+    def test_item_id_is_required_unique_and_not_na(self):
+        self.register()
+        self.login()
+
+        for invalid_id in ("N/A", "n/a"):
+            response = self.add_item(item_id=invalid_id)
+            self.assertEqual(response.status_code, 200)
+            self.assertIn(b"Item ID is required and cannot be N/A.", response.data)
+            self.assertIsNone(application.items.search(invalid_id))
+
+        self.assertEqual(self.add_item(item_id="ITEM-104").status_code, 302)
+        duplicate = self.add_item(item_id="item-104")
+        self.assertEqual(duplicate.status_code, 200)
+        self.assertIn(b"Item ID already exists.", duplicate.data)
+        with application.database() as connection:
+            count = connection.execute(
+                "SELECT COUNT(*) FROM items WHERE item_id='ITEM-104'"
+            ).fetchone()[0]
+        self.assertEqual(count, 1)
+
     def test_students_can_mark_lost_reports_found_and_notify_reporter(self):
         self.register("owner", "OwnerPass123")
         self.login("owner", "OwnerPass123")
@@ -1279,6 +1300,16 @@ class ApplicationTests(unittest.TestCase):
         self.assertIn("Reports with a photo", html)
         self.assertIn("Blue laptop", html)
         self.assertIn("uploads/", html)
+        self.assertIn('action="/delete/ITEM001"', html)
+        self.assertIn("Delete report", html)
+
+        deletion = self.client.post(
+            "/delete/ITEM001",
+            data={"csrf_token": "dashboard-csrf"},
+        )
+        self.assertEqual(deletion.status_code, 302)
+        self.assertEqual(deletion.headers["Location"], "/admin#reports")
+        self.assertIsNone(application.items.search("ITEM001"))
 
     def test_admin_can_mark_item_claimed_and_close_pending_claims(self):
         self.register("owner", "OwnerPass123")

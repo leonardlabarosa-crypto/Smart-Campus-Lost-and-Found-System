@@ -10,7 +10,7 @@
       <div><label for="name">Item name</label><input id="name" name="name" required maxlength="150" placeholder="e.g. Blue water bottle"></div>
       <div><label for="category">Category</label><input id="category" name="category" required maxlength="100" placeholder="e.g. Personal items"></div>
       <div><label for="status">Report type</label><select id="status" name="status"><option>Lost</option><option>Found</option></select></div>
-      <div><label for="item_id">Item ID</label><input id="item_id" name="item_id" required maxlength="30" placeholder="e.g. ITEM-104"></div>
+      <div><label for="item_id">Item ID</label><input id="item_id" name="item_id" required maxlength="30" placeholder="e.g. ITEM-104" aria-describedby="item-id-hint"><p class="form-hint" id="item-id-hint">Required: choose an ID not used by another report. N/A is not allowed.</p></div>
       <div><label for="location">Location</label><input id="location" name="location" required maxlength="200"></div>
       <div><label for="date_reported">Date reported</label><input id="date_reported" type="date" name="date_reported" required></div>
       <div class="form-wide"><label for="description">Description</label><textarea id="description" name="description" required maxlength="2000" placeholder="Describe the item and where it was last seen"></textarea></div>
