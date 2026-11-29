@@ -33,7 +33,13 @@ class ApplicationTests(unittest.TestCase):
         with self.client.session_transaction() as session:
             return session.setdefault("csrf_token", "test-csrf")
 
-    def register(self, username="student1", password="StrongPass123", email=None):
+    def register(
+        self,
+        username="student1",
+        password="StrongPass123",
+        email=None,
+        user_type="Student",
+    ):
         email = email or f"{username}@example.edu"
         return self.client.post(
             "/register",
@@ -42,6 +48,7 @@ class ApplicationTests(unittest.TestCase):
                 "username": username,
                 "password": password,
                 "email": email,
+                "user_type": user_type,
             },
         )
 
@@ -338,6 +345,13 @@ class ApplicationTests(unittest.TestCase):
                 application.items.search("OLD001")["moderation_status"],
                 "Pending",
             )
+            with application.database() as connection:
+                self.assertEqual(
+                    connection.execute(
+                        "SELECT user_type FROM users WHERE id=1"
+                    ).fetchone()["user_type"],
+                    "Student",
+                )
         finally:
             application.DB = original_db
             application.load()
@@ -417,6 +431,47 @@ class ApplicationTests(unittest.TestCase):
                 "SELECT id FROM users WHERE username='sevenchr'"
             ).fetchone()
         self.assertIsNone(account)
+
+    def test_registration_requires_and_saves_campus_category(self):
+        registration_page = self.client.get("/register")
+        self.assertIn(b'name="user_type" required', registration_page.data)
+        for user_type in ("Student", "Faculty", "Staff"):
+            username = f"{user_type.lower()}acct"
+            response = self.register(
+                username,
+                "StrongPass123",
+                user_type=user_type,
+            )
+            self.assertEqual(response.status_code, 302)
+            with application.database() as connection:
+                account = connection.execute(
+                    "SELECT role,user_type FROM users WHERE username=?",
+                    (username,),
+                ).fetchone()
+            self.assertEqual(
+                (account["role"], account["user_type"]),
+                ("student", user_type),
+            )
+
+        invalid = self.register(
+            "unknownrole",
+            "StrongPass123",
+            user_type="Visitor",
+        )
+        self.assertEqual(invalid.status_code, 200)
+        self.assertIn(b"Choose whether you are a student", invalid.data)
+        with application.database() as connection:
+            self.assertIsNone(
+                connection.execute(
+                    "SELECT id FROM users WHERE username='unknownrole'"
+                ).fetchone()
+            )
+
+        self.login("facultyacct")
+        profile = self.client.get("/profile")
+        self.assertIn(b"Faculty", profile.data)
+        dashboard = self.client.get("/")
+        self.assertIn(b"Faculty workspace", dashboard.data)
 
     def test_student_and_admin_profiles_can_change_password(self):
         self.register()

@@ -16,7 +16,7 @@
         <span class="user-avatar" style="width:58px;height:58px;font-size:22px;border-radius:17px">{{ current_user.username[:1]|upper }}</span>
         <div>
           <h2 style="margin:0 0 4px">{{ current_user.username }}</h2>
-          <span class="status">{{ 'Administrator' if current_user.role=='admin' else 'Student' }}</span>
+          <span class="status">{{ 'Administrator' if current_user.role=='admin' else current_user.user_type }}</span>
         </div>
       </div>
       <h3>Recovery email</h3>
@@ -35,7 +35,7 @@
       </form>
       <div class="admin-summary-list">
         <div class="admin-summary-line"><span>Username</span><strong>{{ current_user.username }}</strong></div>
-        <div class="admin-summary-line"><span>Account type</span><strong>{{ 'Administrator' if current_user.role=='admin' else 'Student' }}</strong></div>
+        <div class="admin-summary-line"><span>Account type</span><strong>{{ 'Administrator' if current_user.role=='admin' else current_user.user_type }}</strong></div>
       </div>
     </section>
 

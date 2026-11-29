@@ -242,7 +242,7 @@
           <tr>
             <td><span class="user-avatar">{{ account['username'][:1]|upper }}</span>{{ account['username'] }}{% if account['password_reset_required'] %}<div class="reporter-label">Password change required</div>{% endif %}</td>
             <td>{{ account['email'] or 'Not added' }}</td>
-            <td>{{ 'Administrator' if account['role']=='admin' else 'Student' }}</td>
+            <td>{{ 'Administrator' if account['role']=='admin' else account['user_type'] }}</td>
             <td>{% if account['role']=='student' %}<form method="post" action="{{ url_for('admin_reset_student_password', uid=account['id']) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="btn-secondary" type="submit">Issue temporary password</button></form>{% else %}<span class="item-meta">Use email recovery</span>{% endif %}</td>
           </tr>
         {% else %}

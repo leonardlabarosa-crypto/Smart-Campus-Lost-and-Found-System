@@ -4,7 +4,7 @@
 {% if dashboard %}
   <section class="student-welcome">
     <div class="welcome-content">
-      <div class="dashboard-kicker">Student workspace</div>
+      <div class="dashboard-kicker">{{ current_user.user_type }} workspace</div>
       <h1>Welcome back, {{ current_user.username }}.</h1>
       <p>Keep track of your reports, check the campus board, and help a found item get back to its owner.</p>
       <a class="welcome-cta" href="/add">＋ Create a report</a>

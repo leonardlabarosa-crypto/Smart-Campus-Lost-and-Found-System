@@ -54,6 +54,7 @@ login_attempts = defaultdict(list)
 recovery_attempts = defaultdict(list)
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+VALID_USER_TYPES = {"Student", "Faculty", "Staff"}
 
 
 def conn():
@@ -86,6 +87,8 @@ def init():
                 password TEXT NOT NULL,
                 role TEXT NOT NULL CHECK(role IN ('student','admin')),
                 email TEXT,
+                user_type TEXT NOT NULL DEFAULT 'Student'
+                    CHECK(user_type IN ('Student','Faculty','Staff')),
                 password_reset_required INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS items(
@@ -146,6 +149,13 @@ def init():
         if "password_reset_required" not in user_columns:
             c.execute(
                 "ALTER TABLE users ADD COLUMN password_reset_required INTEGER NOT NULL DEFAULT 0"
+            )
+        if "user_type" not in user_columns:
+            c.execute(
+                """
+                ALTER TABLE users ADD COLUMN user_type TEXT NOT NULL DEFAULT 'Student'
+                    CHECK(user_type IN ('Student','Faculty','Staff'))
+                """
             )
         c.execute(
             """
@@ -314,7 +324,7 @@ def user():
     with database() as c:
         row = c.execute(
             """
-            SELECT id,username,role,email,password_reset_required
+            SELECT id,username,role,email,user_type,password_reset_required
             FROM users WHERE id=?
             """,
             (uid,),
@@ -727,11 +737,14 @@ def register():
     if request.method == "POST":
         name = request.form.get("username", "").strip()
         email = request.form.get("email", "").strip().lower()
+        user_type = request.form.get("user_type", "").strip()
         password = request.form.get("password", "")
         if len(name) < 3 or len(name) > 50:
             flash("Username must be between 3 and 50 characters.", "error")
         elif not valid_email(email):
             flash("Enter a valid email address.", "error")
+        elif user_type not in VALID_USER_TYPES:
+            flash("Choose whether you are a student, faculty member, or staff member.", "error")
         elif len(password) < 8:
             flash("Password must contain at least 8 characters.", "error")
         elif not any(character.isupper() for character in password) or not any(
@@ -743,10 +756,16 @@ def register():
                 with database() as c:
                     c.execute(
                         """
-                        INSERT INTO users(username,password,role,email)
-                        VALUES(?,?,?,?)
+                        INSERT INTO users(username,password,role,email,user_type)
+                        VALUES(?,?,?,?,?)
                         """,
-                        (name, generate_password_hash(password), "student", email),
+                        (
+                            name,
+                            generate_password_hash(password),
+                            "student",
+                            email,
+                            user_type,
+                        ),
                     )
                 flash("Account created. Log in now.", "success")
                 return redirect(url_for("login"))
@@ -1485,7 +1504,7 @@ def admin():
             claims.append(row)
         users = c.execute(
             """
-            SELECT id,username,role,email,password_reset_required
+            SELECT id,username,role,email,user_type,password_reset_required
             FROM users ORDER BY username
             """
         ).fetchall()
@@ -1530,7 +1549,10 @@ def admin():
         "found_items": sum(record["status"] == "Found" for record in all_records),
         "claimed_items": sum(record["status"] == "Claimed" for record in all_records),
         "total_users": len(users),
-        "total_students": sum(account["role"] == "student" for account in users),
+        "total_students": sum(
+            account["role"] == "student" and account["user_type"] == "Student"
+            for account in users
+        ),
         "photos": sum(bool(record.get("image_path")) for record in all_records),
     }
     return render_template(

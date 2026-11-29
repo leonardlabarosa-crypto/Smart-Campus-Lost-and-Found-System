@@ -24,6 +24,14 @@
       <label for="email">Email address</label>
       <input id="email" type="email" name="email" required maxlength="254" autocomplete="email">
       <p class="form-hint">Used for password recovery. Use an address you can access.</p>
+      <label for="user_type">Campus category</label>
+      <select id="user_type" name="user_type" required>
+        <option value="" disabled selected>Select your category</option>
+        <option value="Student">Student</option>
+        <option value="Faculty">Faculty</option>
+        <option value="Staff">Staff</option>
+      </select>
+      <p class="form-hint">Faculty and Staff have the same reporting and claiming access as Students.</p>
       {% endif %}
 
       <label for="password">Password{% if mode=='register' %} (8+ characters){% endif %}</label>
