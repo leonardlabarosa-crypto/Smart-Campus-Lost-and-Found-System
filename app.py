@@ -1,0 +1,1894 @@
+import os
+import sqlite3
+import json
+import hashlib
+import re
+import smtplib
+import ssl
+from email.message import EmailMessage
+from io import BytesIO
+from datetime import datetime, timedelta
+from pathlib import Path
+from secrets import token_hex, token_urlsafe
+from collections import defaultdict
+from contextlib import contextmanager
+from urllib.parse import urlparse
+from uuid import uuid4
+
+from flask import (
+    Flask,
+    abort,
+    flash,
+    redirect,
+    render_template,
+    request,
+    send_file,
+    session,
+    url_for,
+)
+from PIL import Image, UnidentifiedImageError
+from werkzeug.exceptions import RequestEntityTooLarge
+from werkzeug.security import check_password_hash, generate_password_hash
+
+from data_structures import HashTable
+
+
+app = Flask(__name__)
+app.secret_key = os.getenv("SECRET_KEY", "development-only-change-me")
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.getenv("SESSION_COOKIE_SECURE", "false").lower() == "true",
+)
+
+DB = Path(__file__).with_name("campus.db")
+LEGACY_DATA = Path(__file__).with_name("items.json")
+UPLOAD_FOLDER = Path(__file__).with_name("static") / "uploads"
+CLAIM_PROOF_FOLDER = Path(__file__).with_name("claim_proofs")
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+MAX_IMAGE_DIMENSION = 4096
+MAX_IMAGE_PIXELS = 16_000_000
+items = HashTable()
+VALID_STATUSES = {"Lost", "Found", "Claimed"}
+login_attempts = defaultdict(list)
+recovery_attempts = defaultdict(list)
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
+EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def conn():
+    connection = sqlite3.connect(DB)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    return connection
+
+
+@contextmanager
+def database():
+    connection = conn()
+    try:
+        yield connection
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def init():
+    with database() as c:
+        c.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS users(
+                id INTEGER PRIMARY KEY,
+                username TEXT UNIQUE NOT NULL,
+                password TEXT NOT NULL,
+                role TEXT NOT NULL CHECK(role IN ('student','admin')),
+                email TEXT,
+                password_reset_required INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS items(
+                item_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                category TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('Lost','Found','Claimed')),
+                description TEXT NOT NULL,
+                location TEXT NOT NULL,
+                date_reported TEXT NOT NULL,
+                contact TEXT NOT NULL,
+                owner_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                image_path TEXT,
+                FOREIGN KEY(owner_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS notifications(
+                id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                message TEXT NOT NULL,
+                item_id TEXT,
+                created TEXT NOT NULL,
+                seen INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+                FOREIGN KEY(item_id) REFERENCES items(item_id) ON DELETE SET NULL
+            );
+            CREATE TABLE IF NOT EXISTS claims(
+                id INTEGER PRIMARY KEY,
+                item_id TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                message TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'Pending'
+                    CHECK(status IN ('Pending','Approved','Rejected')),
+                proof_image_path TEXT,
+                pickup_location TEXT,
+                collected_at TEXT,
+                UNIQUE(item_id,user_id),
+                FOREIGN KEY(item_id) REFERENCES items(item_id) ON DELETE CASCADE,
+                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS password_reset_tokens(
+                id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                token_hash TEXT UNIQUE NOT NULL,
+                expires_at TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+            """
+        )
+        user_columns = {
+            row["name"] for row in c.execute("PRAGMA table_info(users)").fetchall()
+        }
+        if "email" not in user_columns:
+            c.execute("ALTER TABLE users ADD COLUMN email TEXT")
+        if "password_reset_required" not in user_columns:
+            c.execute(
+                "ALTER TABLE users ADD COLUMN password_reset_required INTEGER NOT NULL DEFAULT 0"
+            )
+        c.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique
+            ON users(email COLLATE NOCASE)
+            WHERE email IS NOT NULL AND email != ''
+            """
+        )
+        item_columns = {
+            row["name"] for row in c.execute("PRAGMA table_info(items)").fetchall()
+        }
+        if "image_path" not in item_columns:
+            c.execute("ALTER TABLE items ADD COLUMN image_path TEXT")
+        claim_columns = {
+            row["name"] for row in c.execute("PRAGMA table_info(claims)").fetchall()
+        }
+        if "proof_image_path" not in claim_columns:
+            c.execute("ALTER TABLE claims ADD COLUMN proof_image_path TEXT")
+        if "pickup_location" not in claim_columns:
+            c.execute("ALTER TABLE claims ADD COLUMN pickup_location TEXT")
+        if "collected_at" not in claim_columns:
+            c.execute("ALTER TABLE claims ADD COLUMN collected_at TEXT")
+
+        admin_username = os.getenv("ADMIN_USERNAME", "admin")
+        admin_password = os.getenv("ADMIN_PASSWORD")
+        admin = c.execute(
+            "SELECT id FROM users WHERE username=?", (admin_username,)
+        ).fetchone()
+        if not admin:
+            if not admin_password:
+                admin_password = token_hex(18)
+                app.logger.warning(
+                    "Generated initial admin password: %s. Set ADMIN_PASSWORD before restarting.",
+                    admin_password,
+                )
+            c.execute(
+                "INSERT INTO users(username,password,role) VALUES(?,?,?)",
+                (
+                    admin_username,
+                    generate_password_hash(admin_password),
+                    "admin",
+                ),
+            )
+        elif admin_password:
+            c.execute(
+                "UPDATE users SET password=? WHERE username=?",
+                (generate_password_hash(admin_password), admin_username),
+            )
+        else:
+            app.logger.warning(
+                "No ADMIN_PASSWORD set. The existing admin password will be preserved."
+            )
+
+
+def load():
+    items.__init__()
+    with database() as c:
+        rows = c.execute("SELECT * FROM items").fetchall()
+
+    if not rows and LEGACY_DATA.exists():
+        try:
+            records = json.loads(LEGACY_DATA.read_text(encoding="utf-8"))
+            if not isinstance(records, list):
+                raise ValueError("items.json must contain a list")
+            with database() as c:
+                for record in records:
+                    required = {
+                        "item_id",
+                        "name",
+                        "category",
+                        "status",
+                        "description",
+                        "location",
+                        "date_reported",
+                        "contact",
+                        "owner_id",
+                    }
+                    if not required.issubset(record):
+                        continue
+                    owner_id = record["owner_id"]
+                    if not c.execute("SELECT id FROM users WHERE id=?", (owner_id,)).fetchone():
+                        continue
+                    c.execute(
+                        """
+                        INSERT OR IGNORE INTO items
+                        (item_id,name,category,status,description,location,
+                         date_reported,contact,owner_id,created_at,image_path)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                        """,
+                        (
+                            record["item_id"].upper(),
+                            record["name"],
+                            record["category"],
+                            record["status"],
+                            record["description"],
+                            record["location"],
+                            record["date_reported"],
+                            record["contact"],
+                            owner_id,
+                            record.get("created_at", datetime.now().isoformat()),
+                            record.get("image_path"),
+                        ),
+                    )
+            with database() as c:
+                rows = c.execute("SELECT * FROM items").fetchall()
+        except (json.JSONDecodeError, OSError, ValueError) as error:
+            app.logger.warning("Unable to migrate legacy items.json: %s", error)
+
+    for row in rows:
+        record = dict(row)
+        items.insert(record["item_id"], record)
+
+
+def save(record):
+    with database() as c:
+        c.execute(
+            """
+            UPDATE items SET name=?,category=?,status=?,description=?,
+            location=?,date_reported=?,contact=?,image_path=? WHERE item_id=?
+            """,
+            (
+                record["name"],
+                record["category"],
+                record["status"],
+                record["description"],
+                record["location"],
+                record["date_reported"],
+                record["contact"],
+                record.get("image_path"),
+                record["item_id"],
+            ),
+        )
+    items.update(record["item_id"], record)
+
+
+def delete_item(item_id):
+    record = items.search(item_id)
+    with database() as c:
+        claim_proof_paths = [
+            row["proof_image_path"]
+            for row in c.execute(
+                "SELECT proof_image_path FROM claims WHERE item_id=?",
+                (item_id,),
+            ).fetchall()
+        ]
+        c.execute("DELETE FROM items WHERE item_id=?", (item_id,))
+    items.delete(item_id)
+    if record:
+        remove_item_image(record.get("image_path"))
+    for proof_path in claim_proof_paths:
+        remove_claim_proof_image(proof_path)
+
+
+def user():
+    uid = session.get("uid")
+    if not uid:
+        return None
+    with database() as c:
+        row = c.execute(
+            """
+            SELECT id,username,role,email,password_reset_required
+            FROM users WHERE id=?
+            """,
+            (uid,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def notify(uid, message, item_id):
+    if not uid:
+        return
+    with database() as c:
+        c.execute(
+            """
+            INSERT INTO notifications(user_id,message,item_id,created)
+            VALUES(?,?,?,?)
+            """,
+            (
+                uid,
+                message,
+                item_id,
+                datetime.now().isoformat(timespec="seconds"),
+            ),
+        )
+
+
+def score(a, b):
+    score_value = 0
+    an = a["name"].lower()
+    bn = b["name"].lower()
+    score_value += 3 if an == bn else (2 if an in bn or bn in an else 0)
+    score_value += 2 if a["category"].lower() == b["category"].lower() else 0
+    score_value += min(
+        2,
+        len(
+            set(a["description"].lower().split())
+            & set(b["description"].lower().split())
+        ),
+    )
+    score_value += 1 if a["location"].lower() == b["location"].lower() else 0
+    return score_value
+
+
+def match(report):
+    for existing in items.values():
+        if (
+            existing["item_id"] != report["item_id"]
+            and {existing["status"], report["status"]} == {"Lost", "Found"}
+            and score(existing, report) >= 4
+        ):
+            notify(
+                existing.get("owner_id"),
+                f"Possible match: {report['name']} ({report['item_id']}). Review the report.",
+                report["item_id"],
+            )
+            notify(
+                report.get("owner_id"),
+                f"Possible match: {existing['name']} ({existing['item_id']}). Review the report.",
+                existing["item_id"],
+            )
+
+
+def valid_text_fields(record, keys):
+    return all(
+        isinstance(record.get(key), str) and record[key].strip()
+        for key in keys
+    )
+
+
+def valid_date(value):
+    try:
+        datetime.strptime(value, "%Y-%m-%d")
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def valid_email(value):
+    return (
+        isinstance(value, str)
+        and len(value) <= 254
+        and EMAIL_PATTERN.fullmatch(value) is not None
+    )
+
+
+def password_email_settings():
+    host = os.getenv("SMTP_HOST", "").strip()
+    sender = os.getenv("SMTP_FROM_EMAIL", "").strip()
+    public_base = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if not host or not sender or not public_base:
+        return None
+
+    try:
+        port = int(os.getenv("SMTP_PORT", "587"))
+    except ValueError as error:
+        raise RuntimeError("SMTP_PORT must be a valid port number.") from error
+    if not 1 <= port <= 65535:
+        raise RuntimeError("SMTP_PORT must be between 1 and 65535.")
+
+    parsed_base = urlparse(public_base)
+    if (
+        parsed_base.scheme not in {"http", "https"}
+        or not parsed_base.netloc
+        or parsed_base.username
+        or parsed_base.password
+    ):
+        raise RuntimeError("PUBLIC_BASE_URL must be an http or https site URL.")
+
+    username = os.getenv("SMTP_USERNAME", "").strip()
+    password = os.getenv("SMTP_PASSWORD", "")
+    if bool(username) != bool(password):
+        raise RuntimeError(
+            "Set both SMTP_USERNAME and SMTP_PASSWORD, or leave both empty."
+        )
+
+    return {
+        "host": host,
+        "port": port,
+        "sender": sender,
+        "public_base": public_base,
+        "username": username,
+        "password": password,
+        "use_tls": os.getenv("SMTP_USE_TLS", "true").lower() == "true",
+    }
+
+
+def send_password_reset_email(recipient, reset_url):
+    settings = password_email_settings()
+    if not settings:
+        raise RuntimeError("Email password recovery is not configured.")
+
+    message = EmailMessage()
+    message["Subject"] = "Reset your Campus Lost & Found password"
+    message["From"] = settings["sender"]
+    message["To"] = recipient
+    message.set_content(
+        "We received a request to reset your Campus Lost & Found password.\n\n"
+        f"Use this link within 30 minutes:\n{reset_url}\n\n"
+        "If you did not request this, you can ignore this email."
+    )
+
+    with smtplib.SMTP(settings["host"], settings["port"], timeout=15) as smtp:
+        if settings["use_tls"]:
+            smtp.starttls(context=ssl.create_default_context())
+        if settings["username"]:
+            smtp.login(settings["username"], settings["password"])
+        smtp.send_message(message)
+
+
+def recovery_rate_limited():
+    address = request.remote_addr or "unknown"
+    now = datetime.now()
+    cutoff = now - timedelta(minutes=30)
+    recovery_attempts[address] = [
+        attempt for attempt in recovery_attempts[address] if attempt > cutoff
+    ]
+    if len(recovery_attempts[address]) >= 5:
+        return True
+    recovery_attempts[address].append(now)
+    return False
+
+
+def save_validated_image(upload, destination_folder):
+    if not upload or not upload.filename:
+        return None
+
+    try:
+        with Image.open(upload.stream) as image:
+            if image.format not in {"JPEG", "PNG", "WEBP"}:
+                raise ValueError("Choose a JPEG, PNG, or WebP image.")
+            if image.width > MAX_IMAGE_DIMENSION or image.height > MAX_IMAGE_DIMENSION:
+                raise ValueError("Image dimensions must not exceed 4096 by 4096 pixels.")
+            if image.width * image.height > MAX_IMAGE_PIXELS:
+                raise ValueError("Image is too large to process.")
+            image.load()
+            normalized = image.convert("RGB")
+            output = BytesIO()
+            normalized.save(output, format="JPEG", quality=85, optimize=True)
+    except ValueError:
+        raise
+    except (OSError, UnidentifiedImageError, Image.DecompressionBombError) as error:
+        raise ValueError("The uploaded file is not a valid supported image.") from error
+
+    destination_folder.mkdir(parents=True, exist_ok=True)
+    filename = f"{uuid4().hex}.jpg"
+    (destination_folder / filename).write_bytes(output.getvalue())
+    return filename
+
+
+def save_item_image(upload):
+    filename = save_validated_image(upload, UPLOAD_FOLDER)
+    return f"uploads/{filename}" if filename else None
+
+
+def save_claim_proof_image(upload):
+    return save_validated_image(upload, CLAIM_PROOF_FOLDER)
+
+
+def remove_item_image(image_path):
+    if not image_path or not image_path.startswith("uploads/"):
+        return
+    filename = Path(image_path).name
+    if filename != image_path[len("uploads/"):]:
+        return
+    image_file = UPLOAD_FOLDER / filename
+    if image_file.is_file():
+        image_file.unlink()
+
+
+def remove_claim_proof_image(filename):
+    if not filename or Path(filename).name != filename:
+        return
+    proof_file = CLAIM_PROOF_FOLDER / filename
+    if proof_file.is_file():
+        proof_file.unlink()
+
+
+def prepare_item(request_form, item_id=""):
+    keys = (
+        "item_id",
+        "name",
+        "category",
+        "status",
+        "description",
+        "location",
+        "date_reported",
+        "contact",
+    )
+    record = {
+        key: request_form.get(key, "").strip()
+        for key in keys
+    }
+    record["item_id"] = (record["item_id"] or item_id).upper()
+    return record
+
+
+def can_view_contact(record, current_user):
+    if not current_user:
+        return False
+    if current_user["role"] == "admin" or record.get("owner_id") == current_user["id"]:
+        return True
+    with database() as c:
+        approved = c.execute(
+            """
+            SELECT id FROM claims
+            WHERE item_id=? AND user_id=? AND status='Approved'
+            """,
+            (record["item_id"], current_user["id"]),
+        ).fetchone()
+    return approved is not None
+
+
+def decorate_contacts(records):
+    current_user = user()
+    for record in records:
+        record["can_view_contact"] = can_view_contact(record, current_user)
+    return records
+
+
+@app.before_request
+def csrf_protection():
+    if session.get("uid") and request.endpoint not in {"profile", "logout", "static"}:
+        current_user = user()
+        if current_user and current_user.get("password_reset_required"):
+            return redirect(url_for("profile"))
+    if request.method == "GET":
+        return None
+    if request.path.startswith("/static"):
+        return None
+    if not session.get("csrf_token"):
+        session["csrf_token"] = token_hex(32)
+    supplied = request.form.get("csrf_token")
+    if not supplied or supplied != session["csrf_token"]:
+        abort(400, "Invalid or missing CSRF token")
+    return None
+
+
+@app.after_request
+def security_headers(response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "script-src 'self'; img-src 'self' data:"
+    )
+    return response
+
+
+@app.errorhandler(RequestEntityTooLarge)
+def upload_too_large(_error):
+    return "Request is too large. Item photos must be smaller than 5 MB.", 413
+
+
+@app.context_processor
+def ctx():
+    current_user = user()
+    count = 0
+    if current_user:
+        with database() as c:
+            count = c.execute(
+                "SELECT COUNT(*) FROM notifications WHERE user_id=? AND seen=0",
+                (current_user["id"],),
+            ).fetchone()[0]
+    if "csrf_token" not in session:
+        session["csrf_token"] = token_hex(32)
+    return {
+        "logged_user": current_user,
+        "unread_count": count,
+        "csrf_token": session["csrf_token"],
+    }
+
+
+@app.route("/")
+def index():
+    current_user = user()
+    records = sorted(
+        items.values(),
+        key=lambda record: record.get("created_at", ""),
+        reverse=True,
+    )
+    dashboard = None
+    claimable_records = []
+    if current_user and current_user["role"] != "admin":
+        own_records = [
+            record
+            for record in records
+            if record.get("owner_id") == current_user["id"]
+        ]
+        claimable_records = [
+            record
+            for record in records
+            if record["status"] == "Found"
+            and record.get("owner_id") != current_user["id"]
+        ]
+        with database() as c:
+            claim_count = c.execute(
+                "SELECT COUNT(*) FROM claims WHERE user_id=?",
+                (current_user["id"],),
+            ).fetchone()[0]
+        dashboard = {
+            "my_reports": len(own_records),
+            "my_lost": sum(record["status"] == "Lost" for record in own_records),
+            "my_found": sum(record["status"] == "Found" for record in own_records),
+            "my_claims": claim_count,
+        }
+    return render_template(
+        "home.html",
+        records=decorate_contacts(records),
+        dashboard=dashboard,
+        claimable_records=claimable_records,
+        current_user=current_user,
+    )
+
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    if request.method == "POST":
+        name = request.form.get("username", "").strip()
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
+        if len(name) < 3 or len(name) > 50:
+            flash("Username must be between 3 and 50 characters.", "error")
+        elif not valid_email(email):
+            flash("Enter a valid email address.", "error")
+        elif len(password) < 8:
+            flash("Password must contain at least 8 characters.", "error")
+        elif not any(character.isupper() for character in password) or not any(
+            character.isdigit() for character in password
+        ):
+            flash("Password must contain an uppercase letter and a number.", "error")
+        else:
+            try:
+                with database() as c:
+                    c.execute(
+                        """
+                        INSERT INTO users(username,password,role,email)
+                        VALUES(?,?,?,?)
+                        """,
+                        (name, generate_password_hash(password), "student", email),
+                    )
+                flash("Account created. Log in now.", "success")
+                return redirect(url_for("login"))
+            except sqlite3.IntegrityError:
+                flash("Username or email is already registered.", "error")
+    return render_template("auth.html", mode="register")
+
+
+def login_limited():
+    address = request.remote_addr or "unknown"
+    now = datetime.now()
+    cutoff = now - timedelta(minutes=15)
+    login_attempts[address] = [
+        attempt for attempt in login_attempts[address] if attempt > cutoff
+    ]
+    return len(login_attempts[address]) >= 10
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        if login_limited():
+            flash("Too many login attempts. Try again in 15 minutes.", "error")
+            return render_template("auth.html", mode="login")
+
+        address = request.remote_addr or "unknown"
+        login_attempts[address].append(datetime.now())
+        with database() as c:
+            row = c.execute(
+                "SELECT * FROM users WHERE username=?",
+                (request.form.get("username", "").strip(),),
+            ).fetchone()
+        if row and check_password_hash(
+            row["password"], request.form.get("password", "")
+        ):
+            login_attempts[address].clear()
+            session.clear()
+            session["uid"] = row["id"]
+            session["csrf_token"] = token_hex(32)
+            if row["password_reset_required"]:
+                return redirect(url_for("profile"))
+            return redirect(url_for("admin") if row["role"] == "admin" else url_for("index"))
+        flash("Incorrect username or password.", "error")
+    return render_template("auth.html", mode="login")
+
+
+@app.route("/logout", methods=["POST"])
+def logout():
+    session.clear()
+    return redirect(url_for("index"))
+
+
+@app.route("/profile", methods=["GET", "POST"])
+def profile():
+    current_user = user()
+    if not current_user:
+        flash("Log in to view your profile.", "error")
+        return redirect(url_for("login"))
+
+    if request.method == "POST":
+        action = request.form.get("action", "change_password")
+        current_password = request.form.get("current_password", "")
+        with database() as c:
+            account = c.execute(
+                "SELECT password FROM users WHERE id=?",
+                (current_user["id"],),
+            ).fetchone()
+
+        if action == "update_email":
+            new_email = request.form.get("email", "").strip().lower()
+            if not valid_email(new_email):
+                flash("Enter a valid email address.", "error")
+            elif not account or not check_password_hash(
+                account["password"], current_password
+            ):
+                flash("Current password is incorrect.", "error")
+            else:
+                try:
+                    with database() as c:
+                        c.execute(
+                            "UPDATE users SET email=? WHERE id=?",
+                            (new_email, current_user["id"]),
+                        )
+                        c.execute(
+                            "DELETE FROM password_reset_tokens WHERE user_id=?",
+                            (current_user["id"],),
+                        )
+                    flash("Recovery email updated.", "success")
+                    return redirect(url_for("profile"))
+                except sqlite3.IntegrityError:
+                    flash("That email address is already associated with an account.", "error")
+        elif action == "change_password":
+            new_password = request.form.get("new_password", "")
+            confirm_password = request.form.get("confirm_password", "")
+            if not account or not check_password_hash(
+                account["password"], current_password
+            ):
+                flash("Current password is incorrect.", "error")
+            elif len(new_password) < 8:
+                flash("New password must contain at least 8 characters.", "error")
+            elif len(new_password) > 128:
+                flash("New password must not exceed 128 characters.", "error")
+            elif not any(character.isupper() for character in new_password) or not any(
+                character.isdigit() for character in new_password
+            ):
+                flash("New password must include an uppercase letter and a number.", "error")
+            elif new_password != confirm_password:
+                flash("New password and confirmation do not match.", "error")
+            elif check_password_hash(account["password"], new_password):
+                flash("Choose a password different from your current password.", "error")
+            else:
+                with database() as c:
+                    c.execute(
+                        """
+                        UPDATE users SET password=?,password_reset_required=0
+                        WHERE id=?
+                        """,
+                        (generate_password_hash(new_password), current_user["id"]),
+                    )
+                    c.execute(
+                        "DELETE FROM password_reset_tokens WHERE user_id=?",
+                        (current_user["id"],),
+                    )
+                flash("Your password has been updated.", "success")
+                return redirect(url_for("profile"))
+        else:
+            abort(400)
+
+    return render_template("profile.html", current_user=current_user)
+
+
+def reset_token_hash(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+@app.route("/forgot-password", methods=["GET", "POST"])
+def forgot_password():
+    try:
+        mail_settings = password_email_settings()
+    except RuntimeError as error:
+        app.logger.error("Invalid password recovery configuration: %s", error)
+        mail_settings = None
+
+    if request.method == "POST":
+        if recovery_rate_limited():
+            flash("Too many recovery requests. Try again in 30 minutes.", "error")
+        elif not mail_settings:
+            flash(
+                "Email recovery is not configured. Contact an administrator for help.",
+                "error",
+            )
+        else:
+            email = request.form.get("email", "").strip().lower()
+            if not valid_email(email):
+                flash("Enter a valid email address.", "error")
+            else:
+                with database() as c:
+                    account = c.execute(
+                        "SELECT id FROM users WHERE email=? COLLATE NOCASE",
+                        (email,),
+                    ).fetchone()
+
+                if account:
+                    token = token_urlsafe(32)
+                    token_digest = reset_token_hash(token)
+                    now = datetime.now()
+                    with database() as c:
+                        c.execute(
+                            "DELETE FROM password_reset_tokens WHERE user_id=?",
+                            (account["id"],),
+                        )
+                        c.execute(
+                            """
+                            INSERT INTO password_reset_tokens
+                            (user_id,token_hash,expires_at,created_at)
+                            VALUES(?,?,?,?)
+                            """,
+                            (
+                                account["id"],
+                                token_digest,
+                                (now + timedelta(minutes=30)).isoformat(),
+                                now.isoformat(),
+                            ),
+                        )
+
+                    reset_url = (
+                        mail_settings["public_base"]
+                        + url_for("reset_password", token=token)
+                    )
+                    try:
+                        send_password_reset_email(email, reset_url)
+                    except (OSError, smtplib.SMTPException, RuntimeError) as error:
+                        app.logger.error(
+                            "Unable to deliver password recovery email: %s", error
+                        )
+                        with database() as c:
+                            c.execute(
+                                "DELETE FROM password_reset_tokens WHERE user_id=?",
+                                (account["id"],),
+                            )
+
+                flash(
+                    "If an account uses that email, a reset link will be sent. "
+                    "If no email arrives, contact an administrator.",
+                    "success",
+                )
+
+    try:
+        recovery_available = password_email_settings() is not None
+    except RuntimeError:
+        recovery_available = False
+    return render_template(
+        "forgot_password.html",
+        recovery_available=recovery_available,
+    )
+
+
+@app.route("/reset-password/<token>", methods=["GET", "POST"])
+def reset_password(token):
+    if len(token) > 200:
+        abort(404)
+    token_digest = reset_token_hash(token)
+    now = datetime.now().isoformat()
+    with database() as c:
+        reset_record = c.execute(
+            """
+            SELECT user_id FROM password_reset_tokens
+            WHERE token_hash=? AND expires_at>?
+            """,
+            (token_digest, now),
+        ).fetchone()
+
+    if not reset_record:
+        return (
+            render_template("reset_password.html", valid_token=False),
+            400,
+        )
+
+    if request.method == "POST":
+        password = request.form.get("password", "")
+        confirmation = request.form.get("confirm_password", "")
+        if len(password) < 8:
+            flash("Password must contain at least 8 characters.", "error")
+        elif len(password) > 128:
+            flash("Password must not exceed 128 characters.", "error")
+        elif not any(character.isupper() for character in password) or not any(
+            character.isdigit() for character in password
+        ):
+            flash("Password must include an uppercase letter and a number.", "error")
+        elif password != confirmation:
+            flash("Password and confirmation do not match.", "error")
+        else:
+            with database() as c:
+                c.execute(
+                    """
+                    UPDATE users
+                    SET password=?,password_reset_required=0
+                    WHERE id=?
+                    """,
+                    (generate_password_hash(password), reset_record["user_id"]),
+                )
+                c.execute(
+                    "DELETE FROM password_reset_tokens WHERE user_id=?",
+                    (reset_record["user_id"],),
+                )
+            flash("Password reset complete. You can now log in.", "success")
+            return redirect(url_for("login"))
+
+    return render_template("reset_password.html", valid_token=True)
+
+
+@app.route("/search")
+def search():
+    query = request.args.get("q", "").lower().strip()
+    records = [
+        record
+        for record in items.values()
+        if not query
+        or query
+        in " ".join(
+            str(record.get(key, ""))
+            for key in (
+                "item_id",
+                "name",
+                "category",
+                "description",
+                "location",
+                "status",
+            )
+        ).lower()
+    ]
+    return render_template("home.html", records=decorate_contacts(records))
+
+
+@app.route("/add", methods=["GET", "POST"])
+def add():
+    current_user = user()
+    if not current_user:
+        flash("Log in first.", "error")
+        return redirect(url_for("login"))
+    if request.method == "POST":
+        record = prepare_item(request.form)
+        text_keys = (
+            "item_id",
+            "name",
+            "category",
+            "status",
+            "description",
+            "location",
+            "date_reported",
+            "contact",
+        )
+        if not valid_text_fields(record, text_keys):
+            flash("Complete all fields.", "error")
+        elif record["status"] not in VALID_STATUSES:
+            flash("Invalid item status.", "error")
+        elif not valid_date(record["date_reported"]):
+            flash("Date reported must use YYYY-MM-DD format.", "error")
+        elif len(record["item_id"]) > 30 or len(record["description"]) > 2000:
+            flash("Item ID or description is too long.", "error")
+        elif items.search(record["item_id"]):
+            flash("Item ID already exists.", "error")
+        else:
+            try:
+                record["image_path"] = save_item_image(request.files.get("photo"))
+            except ValueError as error:
+                flash(str(error), "error")
+                return render_template("add.html")
+            record.update(
+                owner_id=current_user["id"],
+                created_at=datetime.now().isoformat(),
+            )
+            try:
+                with database() as c:
+                    c.execute(
+                        """
+                        INSERT INTO items
+                        (item_id,name,category,status,description,location,
+                         date_reported,contact,owner_id,created_at,image_path)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                        """,
+                        (
+                            record["item_id"],
+                            record["name"],
+                            record["category"],
+                            record["status"],
+                            record["description"],
+                            record["location"],
+                            record["date_reported"],
+                            record["contact"],
+                            record["owner_id"],
+                            record["created_at"],
+                            record["image_path"],
+                        ),
+                    )
+            except Exception:
+                remove_item_image(record["image_path"])
+                raise
+            items.insert(record["item_id"], record)
+            match(record)
+            flash("Report saved; possible matches checked.", "success")
+            return redirect(url_for("index"))
+    return render_template("add.html")
+
+
+@app.route("/edit/<iid>", methods=["GET", "POST"])
+def edit(iid):
+    current_user = user()
+    record = items.search(iid)
+    if not current_user:
+        return redirect(url_for("login"))
+    if current_user["role"] != "admin":
+        abort(403)
+    if not record:
+        flash("Record not found.", "error")
+        return redirect(url_for("index"))
+    if request.method == "POST":
+        candidate = dict(record)
+        for key in (
+            "name",
+            "category",
+            "status",
+            "description",
+            "location",
+            "date_reported",
+            "contact",
+        ):
+            candidate[key] = request.form.get(key, "").strip()
+        if not valid_text_fields(
+            candidate,
+            ("name", "category", "status", "description", "location", "date_reported", "contact"),
+        ):
+            flash("Complete all fields.", "error")
+        elif candidate["status"] not in VALID_STATUSES:
+            flash("Invalid item status.", "error")
+        elif not valid_date(candidate["date_reported"]):
+            flash("Date reported must use YYYY-MM-DD format.", "error")
+        elif len(candidate["description"]) > 2000:
+            flash("Description is too long.", "error")
+        else:
+            old_image_path = record.get("image_path")
+            remove_photo = request.form.get("remove_photo") == "yes"
+            try:
+                uploaded_path = save_item_image(request.files.get("photo"))
+            except ValueError as error:
+                flash(str(error), "error")
+                return render_template("edit.html", r=record)
+            candidate["image_path"] = (
+                uploaded_path
+                if uploaded_path
+                else (None if remove_photo else old_image_path)
+            )
+            try:
+                save(candidate)
+            except Exception:
+                remove_item_image(uploaded_path)
+                raise
+            if old_image_path != candidate["image_path"]:
+                remove_item_image(old_image_path)
+            flash("Item updated.", "success")
+            return redirect(url_for("index"))
+    return render_template("edit.html", r=record)
+
+
+@app.route("/delete/<iid>", methods=["POST"])
+def delete(iid):
+    current_user = user()
+    record = items.search(iid)
+    if not current_user:
+        return redirect(url_for("login"))
+    if current_user["role"] != "admin":
+        abort(403)
+    if not record:
+        flash("Record not found.", "error")
+        return redirect(url_for("index"))
+    with database() as c:
+        has_claims = c.execute(
+            "SELECT 1 FROM claims WHERE item_id=? LIMIT 1",
+            (iid,),
+        ).fetchone()
+        has_collected_approval = c.execute(
+            """
+            SELECT 1 FROM claims
+            WHERE item_id=? AND status='Approved' AND collected_at IS NOT NULL
+            LIMIT 1
+            """,
+            (iid,),
+        ).fetchone()
+    if has_claims and not has_collected_approval:
+        flash(
+            "This report has claim history. An approved claim must be marked collected before deletion.",
+            "error",
+        )
+        return redirect(url_for("admin") + "#claims")
+    delete_item(iid)
+    flash("Deleted.", "success")
+    return redirect(url_for("index"))
+
+
+@app.route("/notifications")
+def notifications():
+    current_user = user()
+    if not current_user:
+        return redirect(url_for("login"))
+    current_filter = request.args.get("filter", "all")
+    if current_filter not in {"all", "unread", "read"}:
+        abort(400, "Invalid notification filter")
+
+    with database() as c:
+        counts = c.execute(
+            """
+            SELECT COUNT(*) AS total_count,
+                   COALESCE(SUM(CASE WHEN seen=0 THEN 1 ELSE 0 END),0) AS unread_count,
+                   COALESCE(SUM(CASE WHEN seen=1 THEN 1 ELSE 0 END),0) AS read_count
+            FROM notifications
+            WHERE user_id=?
+            """,
+            (current_user["id"],),
+        ).fetchone()
+        query = "SELECT * FROM notifications WHERE user_id=?"
+        parameters = [current_user["id"]]
+        if current_filter == "unread":
+            query += " AND seen=0"
+        elif current_filter == "read":
+            query += " AND seen=1"
+        query += " ORDER BY id DESC"
+        rows = c.execute(
+            query,
+            parameters,
+        ).fetchall()
+    return render_template(
+        "notifications.html",
+        rows=rows,
+        counts=counts,
+        current_filter=current_filter,
+    )
+
+
+@app.route("/notifications/<int:notification_id>/read", methods=["POST"])
+def mark_notification_read(notification_id):
+    current_user = user()
+    if not current_user:
+        return redirect(url_for("login"))
+    current_filter = request.form.get("filter", "all")
+    if current_filter not in {"all", "unread", "read"}:
+        abort(400, "Invalid notification filter")
+    with database() as c:
+        cursor = c.execute(
+            "UPDATE notifications SET seen=1 WHERE id=? AND user_id=?",
+            (notification_id, current_user["id"]),
+        )
+        if cursor.rowcount == 0:
+            abort(404)
+    flash("Notification marked as read.", "success")
+    return redirect(url_for("notifications", filter=current_filter))
+
+
+@app.route("/notifications/read-all", methods=["POST"])
+def mark_all_notifications_read():
+    current_user = user()
+    if not current_user:
+        return redirect(url_for("login"))
+    current_filter = request.form.get("filter", "all")
+    if current_filter not in {"all", "unread", "read"}:
+        abort(400, "Invalid notification filter")
+    with database() as c:
+        c.execute(
+            "UPDATE notifications SET seen=1 WHERE user_id=? AND seen=0",
+            (current_user["id"],),
+        )
+    flash("All notifications marked as read.", "success")
+    return redirect(url_for("notifications", filter=current_filter))
+
+
+@app.route("/notifications/<int:notification_id>/clear", methods=["POST"])
+def clear_notification(notification_id):
+    current_user = user()
+    if not current_user:
+        return redirect(url_for("login"))
+    current_filter = request.form.get("filter", "all")
+    if current_filter not in {"all", "unread", "read"}:
+        abort(400, "Invalid notification filter")
+    with database() as c:
+        cursor = c.execute(
+            "DELETE FROM notifications WHERE id=? AND user_id=?",
+            (notification_id, current_user["id"]),
+        )
+        if cursor.rowcount == 0:
+            abort(404)
+    flash("Notification cleared.", "success")
+    return redirect(url_for("notifications", filter=current_filter))
+
+
+@app.route("/notifications/clear", methods=["POST"])
+def clear_all_notifications():
+    current_user = user()
+    if not current_user:
+        return redirect(url_for("login"))
+    current_filter = request.form.get("filter", "all")
+    if current_filter not in {"all", "unread", "read"}:
+        abort(400, "Invalid notification filter")
+    with database() as c:
+        c.execute(
+            "DELETE FROM notifications WHERE user_id=?",
+            (current_user["id"],),
+        )
+    flash("All notifications cleared.", "success")
+    return redirect(url_for("notifications", filter=current_filter))
+
+
+@app.route("/claim/<iid>", methods=["POST"])
+def claim(iid):
+    current_user = user()
+    record = items.search(iid)
+    message = request.form.get("message", "").strip()
+    if not current_user:
+        return redirect(url_for("login"))
+    if (
+        not record
+        or record["status"] != "Found"
+        or current_user["role"] != "student"
+        or record.get("owner_id") == current_user["id"]
+        or not message
+        or len(message) > 1000
+    ):
+        flash("Cannot submit claim; check item and claim details.", "error")
+    else:
+        try:
+            proof_image_path = save_claim_proof_image(
+                request.files.get("proof_image")
+            )
+        except ValueError as error:
+            flash(str(error), "error")
+            return redirect(url_for("index"))
+        if not proof_image_path:
+            flash("Upload a proof photo before submitting your claim.", "error")
+            return redirect(url_for("index"))
+
+        old_proof_path = None
+        duplicate_claim = False
+        try:
+            with database() as c:
+                existing_claim = c.execute(
+                    """
+                    SELECT id,status,proof_image_path FROM claims
+                    WHERE item_id=? AND user_id=?
+                    """,
+                    (iid, current_user["id"]),
+                ).fetchone()
+                if existing_claim and existing_claim["status"] != "Rejected":
+                    duplicate_claim = True
+                elif existing_claim:
+                    old_proof_path = existing_claim["proof_image_path"]
+                    c.execute(
+                        """
+                        UPDATE claims
+                        SET message=?,proof_image_path=?,pickup_location=NULL,
+                            status='Pending'
+                        WHERE id=?
+                        """,
+                        (message, proof_image_path, existing_claim["id"]),
+                    )
+                else:
+                    c.execute(
+                        """
+                        INSERT INTO claims
+                        (item_id,user_id,message,proof_image_path)
+                        VALUES(?,?,?,?)
+                        """,
+                        (iid, current_user["id"], message, proof_image_path),
+                    )
+        except sqlite3.IntegrityError:
+            remove_claim_proof_image(proof_image_path)
+            flash("You have already submitted a claim for this item.", "error")
+        except sqlite3.Error:
+            remove_claim_proof_image(proof_image_path)
+            raise
+        else:
+            if duplicate_claim:
+                remove_claim_proof_image(proof_image_path)
+                flash("You have already submitted a claim for this item.", "error")
+            else:
+                remove_claim_proof_image(old_proof_path)
+                notify(
+                    record.get("owner_id"),
+                    f"Claim request submitted for {iid}; admin will review.",
+                    iid,
+                )
+                flash("Claim sent for admin review with proof photo.", "success")
+    return redirect(url_for("index"))
+
+
+@app.route("/admin")
+def admin():
+    current_user = user()
+    if not current_user:
+        return redirect(url_for("login"))
+    if current_user["role"] != "admin":
+        abort(403)
+    claim_filter = request.args.get("claim_status", "all")
+    if claim_filter not in {"all", "Pending", "Approved", "Rejected", "Collected"}:
+        claim_filter = "all"
+    item_filter = request.args.get("item_status", "all")
+    if item_filter not in {"all", *VALID_STATUSES}:
+        item_filter = "all"
+    item_query = request.args.get("q", "").strip()
+
+    with database() as c:
+        claim_total = c.execute("SELECT COUNT(*) FROM claims").fetchone()[0]
+        claim_status_counts = {
+            "all": claim_total,
+            "Pending": 0,
+            "Approved": 0,
+            "Rejected": 0,
+            "Collected": 0,
+        }
+        for row in c.execute(
+            "SELECT status,COUNT(*) AS amount FROM claims GROUP BY status"
+        ).fetchall():
+            claim_status_counts[row["status"]] = row["amount"]
+        claim_status_counts["Collected"] = c.execute(
+            """
+            SELECT COUNT(*) FROM claims
+            WHERE status='Approved' AND collected_at IS NOT NULL
+            """
+        ).fetchone()[0]
+        pending_claims = claim_status_counts["Pending"]
+        claim_sql = """
+            SELECT claims.*, users.username, items.name AS item_name,
+                   items.image_path, items.location AS item_location,
+                   items.status AS item_status
+            FROM claims
+            JOIN users ON users.id=claims.user_id
+            LEFT JOIN items ON items.item_id=claims.item_id
+        """
+        claim_parameters = ()
+        if claim_filter == "Collected":
+            claim_sql += (
+                " WHERE claims.status='Approved' AND claims.collected_at IS NOT NULL"
+            )
+        elif claim_filter != "all":
+            claim_sql += " WHERE claims.status=?"
+            claim_parameters = (claim_filter,)
+        claim_sql += " ORDER BY claims.id DESC"
+        claim_rows = c.execute(claim_sql, claim_parameters).fetchall()
+        claims = []
+        for claim in claim_rows:
+            row = dict(claim)
+            proof_path = row["proof_image_path"]
+            row["proof_available"] = bool(
+                proof_path
+                and Path(proof_path).name == proof_path
+                and (CLAIM_PROOF_FOLDER / proof_path).is_file()
+            )
+            claims.append(row)
+        users = c.execute(
+            """
+            SELECT id,username,role,email,password_reset_required
+            FROM users ORDER BY username
+            """
+        ).fetchall()
+
+        owner_names = {
+            row["item_id"]: row["username"]
+            for row in c.execute(
+                """
+                SELECT items.item_id, users.username
+                FROM items JOIN users ON users.id=items.owner_id
+                """
+            ).fetchall()
+        }
+
+    all_records = items.values()
+    all_records.sort(key=lambda record: record.get("created_at", ""), reverse=True)
+    for record in all_records:
+        record["owner_name"] = owner_names.get(record["item_id"], "Unknown")
+    filtered_records = [
+        record
+        for record in all_records
+        if (item_filter == "all" or record["status"] == item_filter)
+        and (
+            not item_query
+            or item_query.lower()
+            in " ".join(
+                str(record.get(key, ""))
+                for key in ("item_id", "name", "category", "location", "owner_name")
+            ).lower()
+        )
+    ]
+    stats = {
+        "pending_claims": pending_claims,
+        "total_items": len(all_records),
+        "lost_items": sum(record["status"] == "Lost" for record in all_records),
+        "found_items": sum(record["status"] == "Found" for record in all_records),
+        "claimed_items": sum(record["status"] == "Claimed" for record in all_records),
+        "total_users": len(users),
+        "total_students": sum(account["role"] == "student" for account in users),
+        "photos": sum(bool(record.get("image_path")) for record in all_records),
+    }
+    return render_template(
+        "admin.html",
+        records=filtered_records,
+        claims=claims,
+        users=users,
+        stats=stats,
+        claim_total=claim_total,
+        claim_filter=claim_filter,
+        claim_status_counts=claim_status_counts,
+        item_filter=item_filter,
+        item_query=item_query,
+    )
+
+
+@app.route("/admin/item/<iid>/claimed", methods=["POST"])
+def mark_claimed(iid):
+    current_user = user()
+    if not current_user or current_user["role"] != "admin":
+        abort(403)
+
+    with database() as c:
+        item = c.execute(
+            "SELECT owner_id,status FROM items WHERE item_id=?", (iid,)
+        ).fetchone()
+        if not item:
+            flash("Item report not found.", "error")
+            return redirect(url_for("admin") + "#reports")
+        if item["status"] == "Claimed":
+            flash("This item is already marked as claimed.", "success")
+            return redirect(url_for("admin") + "#reports")
+
+        pending_claims = c.execute(
+            "SELECT user_id FROM claims WHERE item_id=? AND status='Pending'",
+            (iid,),
+        ).fetchall()
+        c.execute(
+            "UPDATE items SET status='Claimed' WHERE item_id=?",
+            (iid,),
+        )
+        c.execute(
+            "UPDATE claims SET status='Rejected' WHERE item_id=? AND status='Pending'",
+            (iid,),
+        )
+
+        created = datetime.now().isoformat(timespec="seconds")
+        recipients = []
+        if item["owner_id"]:
+            recipients.append(
+                (item["owner_id"], f"An administrator marked item {iid} as claimed.")
+            )
+        recipients.extend(
+            (
+                claim["user_id"],
+                f"Your pending claim for {iid} was closed because the item was marked as claimed.",
+            )
+            for claim in pending_claims
+        )
+        for user_id, message in recipients:
+            c.execute(
+                """
+                INSERT INTO notifications(user_id,message,item_id,created)
+                VALUES(?,?,?,?)
+                """,
+                (user_id, message, iid, created),
+            )
+
+    record = items.search(iid)
+    if record:
+        record["status"] = "Claimed"
+        items.update(iid, record)
+    else:
+        load()
+    flash("Item marked as claimed.", "success")
+    return redirect(url_for("admin") + "#reports")
+
+
+@app.route("/item/<iid>/found", methods=["POST"])
+def mark_found(iid):
+    current_user = user()
+    if not current_user:
+        return redirect(url_for("login"))
+
+    record = items.search(iid)
+    if not record:
+        abort(404)
+    if record["status"] == "Found":
+        flash("This item is already marked as found.", "success")
+    elif record["status"] != "Lost":
+        flash("Only lost items can be marked as found.", "error")
+    else:
+        updated_record = dict(record)
+        updated_record["status"] = "Found"
+        save(updated_record)
+        match(updated_record)
+        if current_user["role"] == "admin":
+            notify(
+                record.get("owner_id"),
+                f"An administrator marked item {iid} as found.",
+                iid,
+            )
+        elif record.get("owner_id") != current_user["id"]:
+            notify(
+                record.get("owner_id"),
+                f"Another student marked item {iid} as found.",
+                iid,
+            )
+        flash("Item marked as found.", "success")
+
+    return redirect(url_for("admin") if current_user["role"] == "admin" else url_for("index"))
+
+
+@app.route("/admin/user/<int:uid>/reset-password", methods=["POST"])
+def admin_reset_student_password(uid):
+    current_user = user()
+    if not current_user or current_user["role"] != "admin":
+        abort(403)
+
+    temporary_password = token_urlsafe(12)
+    with database() as c:
+        account = c.execute(
+            "SELECT id,username FROM users WHERE id=? AND role='student'",
+            (uid,),
+        ).fetchone()
+        if not account:
+            abort(404)
+        c.execute(
+            """
+            UPDATE users
+            SET password=?,password_reset_required=1
+            WHERE id=? AND role='student'
+            """,
+            (generate_password_hash(temporary_password), uid),
+        )
+        c.execute(
+            "DELETE FROM password_reset_tokens WHERE user_id=?",
+            (uid,),
+        )
+
+    flash(
+        f"Temporary password for {account['username']}: {temporary_password}. "
+        "Copy it now and share it privately; it is shown only once. "
+        "The student must change it after signing in.",
+        "success",
+    )
+    return redirect(url_for("admin"))
+
+
+def claim_queue_redirect(claim_filter="all"):
+    if claim_filter not in {"all", "Pending", "Approved", "Rejected", "Collected"}:
+        claim_filter = "all"
+    return redirect(url_for("admin", claim_status=claim_filter) + "#claims")
+
+
+@app.route("/admin/claim/<int:cid>/<decision>", methods=["POST"])
+def review(cid, decision):
+    current_user = user()
+    if not current_user or current_user["role"] != "admin":
+        abort(403)
+    if decision not in ("Approved", "Rejected"):
+        abort(400)
+    claim_filter = request.form.get("claim_status", "all")
+
+    pickup_location = request.form.get("pickup_location", "").strip()
+    notification_rows = []
+    item_id = None
+    with database() as c:
+        claim = c.execute(
+            """
+            SELECT claims.*, items.status AS item_status,
+                   items.owner_id AS item_owner_id
+            FROM claims
+            JOIN items ON items.item_id=claims.item_id
+            WHERE claims.id=?
+            """,
+            (cid,),
+        ).fetchone()
+        if not claim:
+            flash("Claim request not found.", "error")
+            return claim_queue_redirect(claim_filter)
+        if claim["status"] != "Pending":
+            flash("This claim has already been reviewed.", "error")
+            return claim_queue_redirect(claim_filter)
+        if decision == "Approved" and claim["item_status"] != "Found":
+            flash("This item is no longer available for claims.", "error")
+            return claim_queue_redirect(claim_filter)
+        if decision == "Approved":
+            proof_path = claim["proof_image_path"]
+            if (
+                not proof_path
+                or Path(proof_path).name != proof_path
+                or not (CLAIM_PROOF_FOLDER / proof_path).is_file()
+            ):
+                flash("A valid proof photo is required before approving this claim.", "error")
+                return claim_queue_redirect(claim_filter)
+            if not pickup_location or len(pickup_location) > 200:
+                flash("Enter a pickup location of 1 to 200 characters.", "error")
+                return claim_queue_redirect(claim_filter)
+
+        item_id = claim["item_id"]
+        created = datetime.now().isoformat(timespec="seconds")
+        if decision == "Approved":
+            other_pending_claims = c.execute(
+                """
+                SELECT user_id FROM claims
+                WHERE item_id=? AND status='Pending' AND id<>?
+                """,
+                (item_id, cid),
+            ).fetchall()
+            c.execute(
+                """
+                UPDATE claims SET status='Approved',pickup_location=?
+                WHERE id=?
+                """,
+                (pickup_location, cid),
+            )
+            c.execute(
+                """
+                UPDATE claims SET status='Rejected'
+                WHERE item_id=? AND status='Pending' AND id<>?
+                """,
+                (item_id, cid),
+            )
+            c.execute(
+                "UPDATE items SET status='Claimed' WHERE item_id=?",
+                (item_id,),
+            )
+            notification_rows.append(
+                (
+                    claim["user_id"],
+                    f"Your claim for {item_id} was approved. Pick it up at: {pickup_location}.",
+                    item_id,
+                    created,
+                )
+            )
+            if claim["item_owner_id"] != claim["user_id"]:
+                notification_rows.append(
+                    (
+                        claim["item_owner_id"],
+                        f"A claim for your item {item_id} was approved. Pickup location: {pickup_location}.",
+                        item_id,
+                        created,
+                    )
+                )
+            notification_rows.extend(
+                (
+                    other_claim["user_id"],
+                    f"Your pending claim for {item_id} was closed because another claim was approved.",
+                    item_id,
+                    created,
+                )
+                for other_claim in other_pending_claims
+            )
+        else:
+            c.execute(
+                "UPDATE claims SET status='Rejected' WHERE id=?",
+                (cid,),
+            )
+            notification_rows.append(
+                (
+                    claim["user_id"],
+                    f"Your claim for {item_id} was rejected.",
+                    item_id,
+                    created,
+                )
+            )
+
+        c.executemany(
+            """
+            INSERT INTO notifications(user_id,message,item_id,created)
+            VALUES(?,?,?,?)
+            """,
+            notification_rows,
+        )
+
+    if decision == "Approved":
+        record = items.search(item_id)
+        if record:
+            record["status"] = "Claimed"
+            items.update(item_id, record)
+    flash(
+        "Claim approved and item marked as claimed."
+        if decision == "Approved"
+        else (
+            "Claim rejected. The item remains available for other students to claim."
+            if claim["item_status"] == "Found"
+            else "Claim rejected."
+        ),
+        "success",
+    )
+    return claim_queue_redirect(claim_filter)
+
+
+@app.route("/admin/claim/<int:cid>/collected", methods=["POST"])
+def mark_claim_collected(cid):
+    current_user = user()
+    if not current_user or current_user["role"] != "admin":
+        abort(403)
+    claim_filter = request.form.get("claim_status", "all")
+    with database() as c:
+        claim = c.execute(
+            """
+            SELECT claims.status,claims.collected_at,items.status AS item_status
+            FROM claims
+            LEFT JOIN items ON items.item_id=claims.item_id
+            WHERE claims.id=?
+            """,
+            (cid,),
+        ).fetchone()
+        if not claim:
+            abort(404)
+        if claim["item_status"] is None:
+            flash(
+                "The item report no longer exists. Remove this stale claim request instead.",
+                "error",
+            )
+            return claim_queue_redirect(claim_filter)
+        if claim["status"] != "Approved" or claim["item_status"] != "Claimed":
+            flash("Only an approved claim can be marked as collected.", "error")
+            return claim_queue_redirect(claim_filter)
+        if claim["collected_at"]:
+            flash("This claim is already marked as collected.", "error")
+            return claim_queue_redirect(claim_filter)
+        cursor = c.execute(
+            """
+            UPDATE claims SET collected_at=?
+            WHERE id=? AND status='Approved' AND collected_at IS NULL
+            """,
+            (datetime.now().isoformat(timespec="seconds"), cid),
+        )
+        if cursor.rowcount != 1:
+            abort(409, "Claim collection status changed; reload the queue")
+    flash("Item marked as collected. You can now delete the item report.", "success")
+    return claim_queue_redirect(claim_filter)
+
+
+@app.route("/admin/claim/<int:cid>/delete-item", methods=["POST"])
+def delete_collected_claim_item(cid):
+    current_user = user()
+    if not current_user or current_user["role"] != "admin":
+        abort(403)
+    claim_filter = request.form.get("claim_status", "all")
+    with database() as c:
+        claim = c.execute(
+            """
+            SELECT item_id FROM claims
+            WHERE id=? AND status='Approved' AND collected_at IS NOT NULL
+            """,
+            (cid,),
+        ).fetchone()
+    if not claim:
+        abort(403)
+    item_id = claim["item_id"]
+    if not items.search(item_id):
+        abort(404)
+    delete_item(item_id)
+    flash("Collected item report and claim history deleted.", "success")
+    return claim_queue_redirect(claim_filter)
+
+
+@app.route("/admin/claim/<int:cid>/clear-orphaned", methods=["POST"])
+def clear_orphaned_claim(cid):
+    current_user = user()
+    if not current_user or current_user["role"] != "admin":
+        abort(403)
+    claim_filter = request.form.get("claim_status", "all")
+    proof_path = None
+    with database() as c:
+        claim = c.execute(
+            "SELECT item_id,proof_image_path FROM claims WHERE id=?",
+            (cid,),
+        ).fetchone()
+        if not claim:
+            abort(404)
+        proof_path = claim["proof_image_path"]
+        cursor = c.execute(
+            """
+            DELETE FROM claims
+            WHERE id=? AND NOT EXISTS (
+                SELECT 1 FROM items WHERE items.item_id=claims.item_id
+            )
+            """,
+            (cid,),
+        )
+        if cursor.rowcount != 1:
+            abort(409, "The item report exists; use the normal review flow")
+    remove_claim_proof_image(proof_path)
+    flash("Stale claim request cleared.", "success")
+    return claim_queue_redirect(claim_filter)
+
+
+@app.route("/admin/claim/<int:cid>/delete-rejected", methods=["POST"])
+def delete_rejected_claim(cid):
+    current_user = user()
+    if not current_user or current_user["role"] != "admin":
+        abort(403)
+    claim_filter = request.form.get("claim_status", "all")
+    with database() as c:
+        claim = c.execute(
+            """
+            SELECT proof_image_path FROM claims
+            WHERE id=? AND status='Rejected'
+            """,
+            (cid,),
+        ).fetchone()
+        if not claim:
+            abort(404)
+        cursor = c.execute(
+            "DELETE FROM claims WHERE id=? AND status='Rejected'",
+            (cid,),
+        )
+        if cursor.rowcount != 1:
+            abort(409, "Claim status changed; reload the queue")
+    remove_claim_proof_image(claim["proof_image_path"])
+    flash("Rejected claim request deleted.", "success")
+    return claim_queue_redirect(claim_filter)
+
+
+@app.route("/admin/claim/<int:cid>/proof")
+def claim_proof(cid):
+    current_user = user()
+    if not current_user or current_user["role"] != "admin":
+        abort(403)
+
+    with database() as c:
+        claim = c.execute(
+            "SELECT proof_image_path FROM claims WHERE id=?",
+            (cid,),
+        ).fetchone()
+    if not claim or not claim["proof_image_path"]:
+        abort(404)
+
+    filename = claim["proof_image_path"]
+    if Path(filename).name != filename:
+        abort(404)
+    proof_file = CLAIM_PROOF_FOLDER / filename
+    if not proof_file.is_file():
+        abort(404)
+    response = send_file(proof_file, mimetype="image/jpeg", conditional=True, max_age=0)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+init()
+load()
+
+
+if __name__ == "__main__":
+    app.run(debug=os.getenv("FLASK_DEBUG", "false").lower() == "true")

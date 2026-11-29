@@ -1,0 +1,15 @@
+.claim-evidence{display:flex;align-items:flex-start;gap:14px;flex-wrap:wrap;margin:14px 0}
+.claim-evidence figure{margin:0}
+.claim-evidence figcaption{margin-bottom:6px;color:#52657a;font-size:12px;font-weight:800}
+.claim-evidence img{display:block;width:min(100%,260px);height:180px;object-fit:contain;border:1px solid var(--line);border-radius:11px;background:#f7f9fc}
+.claim-actions{align-items:flex-end;flex-wrap:wrap}
+.claim-approval-form{display:grid;grid-template-columns:minmax(180px,1fr) auto;align-items:end;gap:8px;flex:1}
+.claim-approval-form label{font-size:12px}
+.claim-approval-form input{width:100%;max-width:none;margin:5px 0 0;padding:8px 10px}
+.claim-reject-form{flex:none}
+.btn-danger{background:#fff0f0;color:#a33b43}
+.btn-danger:hover{background:#fee2e2;filter:none}
+.claim-warning{margin:0;padding:10px 12px;border-radius:10px;background:#fff7e0;color:#8a5a00;font-size:13px}
+.claim-opportunities{border-color:#cfe5f2;background:linear-gradient(145deg,#fff,#f8fcff)}
+.claim-opportunities .empty{margin-top:12px;background:#fff}
+@media(max-width:560px){.claim-approval-form{grid-template-columns:1fr}}

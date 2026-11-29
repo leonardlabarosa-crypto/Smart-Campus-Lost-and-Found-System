@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+*.db
+*.sqlite
+*.sqlite3
+items.json
+
+claim_proofs/*
+static/uploads/*

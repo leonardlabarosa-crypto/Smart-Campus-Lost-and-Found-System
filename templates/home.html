@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="dashboard-wrap">
+{% if dashboard %}
+  <section class="student-welcome">
+    <div class="welcome-content">
+      <div class="dashboard-kicker">Student workspace</div>
+      <h1>Welcome back, {{ current_user.username }}.</h1>
+      <p>Keep track of your reports, check the campus board, and help a found item get back to its owner.</p>
+      <a class="welcome-cta" href="/add">＋ Create a report</a>
+    </div>
+  </section>
+
+  <section class="dashboard-stats student-stats" aria-label="Your activity">
+    <article class="stat-card"><span class="stat-label">My reports</span><strong class="stat-value">{{ dashboard.my_reports }}</strong><div class="stat-note">Items you have reported</div></article>
+    <article class="stat-card"><span class="stat-label">Lost reports</span><strong class="stat-value">{{ dashboard.my_lost }}</strong><div class="stat-note">Still looking for their owners</div></article>
+    <article class="stat-card"><span class="stat-label">Found reports</span><strong class="stat-value">{{ dashboard.my_found }}</strong><div class="stat-note">Items you have found</div></article>
+    <article class="stat-card"><span class="stat-label">My claims</span><strong class="stat-value">{{ dashboard.my_claims }}</strong><div class="stat-note">Claim requests submitted</div></article>
+  </section>
+
+  <section class="dash-section claim-opportunities" id="claim-items">
+    <div class="dash-heading">
+      <div><h2>Found items you can claim</h2><p>Tell us why the item is yours and upload a proof photo. An administrator will review your request.</p></div>
+      <span class="status">{{ claimable_records|length }} available</span>
+    </div>
+    {% if claimable_records %}
+      {% with records=claimable_records, show_claim_forms=true, show_search=false %}
+        {% include "item_grid.html" %}
+      {% endwith %}
+    {% else %}
+      <div class="empty">No Found reports from another student are available right now. Lost reports cannot be claimed until a student marks them as Found, and Claimed reports are closed. When a Found report appears, you can send your message and proof photo here.</div>
+    {% endif %}
+  </section>
+
+  <div class="dashboard-layout student-layout">
+    <section class="dashboard-main" id="directory">
+      <div class="dash-heading">
+        <div><h2>Campus item board</h2><p>Browse recent lost and found reports.</p></div>
+        <span class="item-meta">{{ records|length }} listed</span>
+      </div>
+      {% with show_claim_forms=false %}
+        {% include "item_grid.html" %}
+      {% endwith %}
+    </section>
+    <aside class="dashboard-side">
+      <div class="dashboard-kicker">Shortcuts</div>
+      <a class="quick-link" href="/add"><span class="quick-icon">＋</span><span><strong>Report an item</strong><small>Lost something or found one?</small></span></a>
+      <a class="quick-link" href="#claim-items"><span class="quick-icon">✓</span><span><strong>Claim a found item</strong><small>Send details and photo proof</small></span></a>
+      <a class="quick-link" href="/notifications"><span class="quick-icon">◎</span><span><strong>Notifications</strong><small>{{ unread_count }} unread update{{ '' if unread_count == 1 else 's' }}</small></span></a>
+      <a class="quick-link" href="#directory"><span class="quick-icon">⌕</span><span><strong>Browse reports</strong><small>Search the campus item board</small></span></a>
+      <div class="dash-section" style="padding:15px;margin-top:18px;background:#f7fbff">
+        <strong style="color:var(--navy)">A quick reminder</strong>
+        <p style="font-size:13px;margin:6px 0 0">Keep identifying details private when submitting a claim. The owner or an administrator can follow up.</p>
+      </div>
+    </aside>
+  </div>
+{% else %}
+  <section class="hero">
+    <div class="eyebrow">A little help goes a long way</div>
+    <h1>Lost something?<br>Let’s bring it home.</h1>
+    <p>Report misplaced belongings, browse found items, and help reunite campus essentials with the people who need them.</p>
+    <div class="hero-actions"><a href="/add">＋ Report an item</a><a class="secondary" href="#directory">Browse items ↓</a></div>
+  </section>
+  <form class="searchbar" action="/search"><input name="q" placeholder="Search by item, category, or location…" aria-label="Search items"><button type="submit">Search</button></form>
+  <div class="dashboard-main" id="directory">
+    <div class="dash-heading"><div><div class="eyebrow">Campus item board</div><h2 style="margin-top:6px">Recent reports</h2></div><span class="item-meta">{{ records|length }} item{{ '' if records|length == 1 else 's' }} listed</span></div>
+    {% with show_search=false %}
+      {% include "item_grid.html" %}
+    {% endwith %}
+  </div>
+{% endif %}
+</div>
+{% endblock %}

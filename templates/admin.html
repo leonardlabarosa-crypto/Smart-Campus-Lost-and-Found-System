@@ -1,0 +1,213 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="dashboard-wrap">
+  <section class="admin-hero">
+    <div class="admin-hero-content">
+      <div class="dashboard-kicker">Campus operations</div>
+      <h1>Administrator dashboard</h1>
+      <p>Review claims, inspect item photos, and keep campus reports organized.</p>
+      <span class="admin-pill"><span class="admin-pill-dot"></span> Admin workspace</span>
+    </div>
+  </section>
+
+  <nav class="dashboard-anchor-nav" aria-label="Dashboard sections">
+    <a href="#claims">Claim queue{% if stats.pending_claims %} · {{ stats.pending_claims }} pending{% endif %}</a>
+    <a href="#reports">Item reports</a>
+    <a href="#accounts">Accounts</a>
+  </nav>
+
+  <section class="dashboard-stats admin-stat-grid" aria-label="Campus overview">
+    <article class="stat-card"><span class="stat-label">Needs review</span><strong class="stat-value">{{ stats.pending_claims }}</strong><div class="stat-note">Pending claim requests</div></article>
+    <article class="stat-card"><span class="stat-label">Total reports</span><strong class="stat-value">{{ stats.total_items }}</strong><div class="stat-note">Across all item statuses</div></article>
+    <article class="stat-card"><span class="stat-label">Lost</span><strong class="stat-value">{{ stats.lost_items }}</strong><div class="stat-note">Items still being searched for</div></article>
+    <article class="stat-card"><span class="stat-label">Found</span><strong class="stat-value">{{ stats.found_items }}</strong><div class="stat-note">Available for claims</div></article>
+    <article class="stat-card"><span class="stat-label">Students</span><strong class="stat-value">{{ stats.total_students }}</strong><div class="stat-note">Registered student accounts</div></article>
+  </section>
+
+  <section class="dash-section" id="claims">
+    <div class="dash-heading">
+      <div><h2>Claim review queue</h2><p>Review the item and claimant details before deciding.</p></div>
+      <span class="status">{{ claim_total }} total</span>
+    </div>
+    <div class="admin-tools">
+      <form method="get" action="{{ url_for('admin') }}#claims">
+        <div><label for="claim_status">Show claims</label>
+          <select id="claim_status" name="claim_status">
+            <option value="all" {% if claim_filter=='all' %}selected{% endif %}>All statuses ({{ claim_status_counts['all'] }})</option>
+            <option value="Pending" {% if claim_filter=='Pending' %}selected{% endif %}>Pending ({{ claim_status_counts['Pending'] }})</option>
+            <option value="Approved" {% if claim_filter=='Approved' %}selected{% endif %}>Approved ({{ claim_status_counts['Approved'] }})</option>
+            <option value="Rejected" {% if claim_filter=='Rejected' %}selected{% endif %}>Rejected ({{ claim_status_counts['Rejected'] }})</option>
+            <option value="Collected" {% if claim_filter=='Collected' %}selected{% endif %}>Collected ({{ claim_status_counts['Collected'] }})</option>
+          </select>
+        </div>
+        <button type="submit">Filter claims</button>
+      </form>
+      <span class="filter-count">Showing {{ claims|length }} request{{ '' if claims|length == 1 else 's' }}</span>
+    </div>
+    <div class="claim-list">
+    {% for c in claims %}
+      <article class="claim-card">
+        <div class="claim-head">
+          <div><div class="claim-title">{{ c['item_name'] or c['item_id'] }} <span class="item-meta">· {{ c['item_id'] }}</span></div><div class="claim-sub">Claim request #{{ c['id'] }} from {{ c['username'] }}</div></div>
+          <span class="claim-status {{ c['status']|lower }}">{{ c['status'] }}</span>
+        </div>
+        {% if c['item_location'] %}<div class="claim-sub">Reported at {{ c['item_location'] }}</div>{% endif %}
+        <p class="claim-message">{{ c['message'] }}</p>
+        <div class="claim-evidence">
+          {% if c['image_path'] %}
+            <figure><figcaption>Reported item</figcaption><a href="{{ url_for('static', filename=c['image_path']) }}"><img src="{{ url_for('static', filename=c['image_path']) }}" alt="Photo of reported item {{ c['item_name'] or c['item_id'] }}" loading="lazy"></a></figure>
+          {% endif %}
+          {% if c['proof_available'] %}
+            <figure><figcaption>Claimant’s proof photo</figcaption><a href="{{ url_for('claim_proof', cid=c['id']) }}"><img src="{{ url_for('claim_proof', cid=c['id']) }}" alt="Proof photo submitted by {{ c['username'] }}" loading="lazy"></a></figure>
+          {% elif c['proof_image_path'] %}
+            <p class="claim-warning">The saved proof photo is unavailable.</p>
+          {% else %}
+            <p class="item-meta">No proof photo was attached to this older request.</p>
+          {% endif %}
+        </div>
+        {% if c['pickup_location'] %}<div class="claim-sub">Pickup location: {{ c['pickup_location'] }}</div>{% endif %}
+        {% if c['item_name'] is none %}
+          <div class="claim-actions">
+            <p class="claim-warning">The item report for this claim no longer exists. This request cannot be approved or marked collected.</p>
+            <form method="post" action="{{ url_for('clear_orphaned_claim', cid=c['id']) }}" onsubmit="return confirm('Remove this stale claim request?')">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="claim_status" value="{{ claim_filter }}">
+              <button class="btn-danger" type="submit">Remove stale request</button>
+            </form>
+          </div>
+        {% elif c['status']=='Pending' %}
+          <div class="claim-actions">
+            {% if c['proof_available'] %}
+              <form class="claim-approval-form" method="post" action="/admin/claim/{{ c['id'] }}/Approved">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="claim_status" value="{{ claim_filter }}">
+                <div><label for="pickup-location-{{ c['id'] }}">Pickup location if approved</label><input id="pickup-location-{{ c['id'] }}" name="pickup_location" maxlength="200" placeholder="e.g. Campus security desk" required></div>
+                <button type="submit">Approve claim</button>
+              </form>
+            {% else %}
+              <p class="claim-warning">Proof is missing on this older request. Reject it and ask the student to resubmit with a proof photo.</p>
+            {% endif %}
+            <form class="claim-reject-form" method="post" action="/admin/claim/{{ c['id'] }}/Rejected"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="claim_status" value="{{ claim_filter }}"><button class="btn-secondary" type="submit">Reject</button></form>
+          </div>
+        {% elif c['status']=='Rejected' %}
+          <div class="claim-actions">
+            {% if c['item_status']=='Found' %}
+              <span class="claim-sub">This rejection applies only to this request. The item remains available for other students to claim.</span>
+            {% endif %}
+            <form method="post" action="{{ url_for('delete_rejected_claim', cid=c['id']) }}" onsubmit="return confirm('Delete this rejected claim request and its proof photo? The item report will remain.')">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="claim_status" value="{{ claim_filter }}">
+              <button class="btn-danger" type="submit">Delete rejected claim</button>
+            </form>
+          </div>
+        {% endif %}
+        {% if c['item_name'] is not none and c['status']=='Approved' %}
+          <div class="claim-actions">
+            {% if c['collected_at'] %}
+              <p class="claim-sub">Collected by owner on {{ c['collected_at'] }}.</p>
+              <form method="post" action="{{ url_for('delete_collected_claim_item', cid=c['id']) }}" onsubmit="return confirm('Delete this collected item report and its claim history? This cannot be undone.')">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="claim_status" value="{{ claim_filter }}">
+                <button class="btn-danger" type="submit">Delete collected item</button>
+              </form>
+            {% else %}
+              <form method="post" action="{{ url_for('mark_claim_collected', cid=c['id']) }}" onsubmit="return confirm('Confirm the owner has picked up this item?')">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="claim_status" value="{{ claim_filter }}">
+                <button class="btn-secondary" type="submit">Mark as collected</button>
+              </form>
+              <span class="claim-sub">Mark collected after the owner has picked it up. Deletion is enabled afterward.</span>
+            {% endif %}
+          </div>
+        {% endif %}
+      </article>
+    {% else %}
+      {% if claim_total == 0 %}
+        <div class="empty">No claim requests yet. A student can submit a request from a Found item on the campus board; it will appear here as Pending.</div>
+      {% else %}
+        <div class="empty">No claims match this filter. Choose All statuses to review requests with a different decision.</div>
+      {% endif %}
+    {% endfor %}
+    </div>
+  </section>
+
+  <section class="dash-section" id="reports">
+    <div class="dash-heading">
+      <div><h2>Item reports</h2><p>Search reports, check photos, and see who submitted them.</p></div>
+      <span class="filter-count">{{ records|length }} shown · {{ stats.total_items }} total</span>
+    </div>
+    <div class="admin-content-grid">
+      <div>
+        <form class="admin-tools" method="get" action="{{ url_for('admin') }}#reports">
+          <div><label for="item_query">Search reports</label><input id="item_query" name="q" value="{{ item_query }}" placeholder="Item, category, location, reporter"></div>
+          <div><label for="item_status">Status</label><select id="item_status" name="item_status"><option value="all" {% if item_filter=='all' %}selected{% endif %}>All statuses</option><option value="Lost" {% if item_filter=='Lost' %}selected{% endif %}>Lost</option><option value="Found" {% if item_filter=='Found' %}selected{% endif %}>Found</option><option value="Claimed" {% if item_filter=='Claimed' %}selected{% endif %}>Claimed</option></select></div>
+          <button type="submit">Search</button>
+          {% if item_query or item_filter!='all' %}<a class="filter-reset" href="{{ url_for('admin') }}#reports">Clear</a>{% endif %}
+        </form>
+        <div class="table-scroll">
+          <table class="admin-table">
+            <thead><tr><th>Report</th><th>Location</th><th>Reported by</th><th>Date</th><th>Status / action</th></tr></thead>
+            <tbody>
+            {% for r in records %}
+              <tr>
+                <td><div class="report-item-cell">{% if r['image_path'] %}<a href="{{ url_for('static', filename=r['image_path']) }}"><img class="photo-thumb" src="{{ url_for('static', filename=r['image_path']) }}" alt="Photo of {{ r['name'] }}" loading="lazy"></a>{% else %}<span class="photo-empty">No photo</span>{% endif %}<span><strong>{{ r['name'] }}</strong><span class="reporter-label">{{ r['item_id'] }} · {{ r['category'] }}</span></span></div></td>
+                <td>{{ r['location'] }}</td><td>{{ r['owner_name'] }}</td><td>{{ r['date_reported'] }}</td>
+                <td><span class="status {{ r['status']|lower }}">{{ r['status'] }}</span>
+                  {% if r['status'] == 'Lost' %}
+                    <form method="post" action="{{ url_for('mark_found', iid=r['item_id']) }}" style="margin:8px 0 0">
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                      <button class="btn-secondary" type="submit">Mark as found</button>
+                    </form>
+                  {% endif %}
+                  {% if r['status'] != 'Claimed' %}
+                    <form method="post" action="{{ url_for('mark_claimed', iid=r['item_id']) }}" style="margin:8px 0 0">
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                      <button class="btn-secondary" type="submit">Mark as claimed</button>
+                    </form>
+                  {% endif %}
+                </td>
+              </tr>
+            {% else %}
+              <tr><td colspan="5" class="item-meta">No item reports match these filters.</td></tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <aside class="distribution-card">
+        <strong style="color:var(--navy)">Report status</strong>
+        {% for label, amount in [('Lost', stats.lost_items), ('Found', stats.found_items), ('Claimed', stats.claimed_items)] %}
+          <div class="distribution-row"><span>{{ label }}</span><span>{{ amount }}</span></div>
+          <div class="distribution-track"><div class="distribution-fill" style="width:{{ (amount * 100 / stats.total_items) if stats.total_items else 0 }}%"></div></div>
+        {% endfor %}
+        <div class="admin-summary-list">
+          <div class="admin-summary-line"><span>Registered accounts</span><strong>{{ stats.total_users }}</strong></div>
+          <div class="admin-summary-line"><span>Reports with a photo</span><strong>{{ stats.photos }}</strong></div>
+          <div class="admin-summary-line"><span>All claims</span><strong>{{ claim_total }}</strong></div>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <section class="dash-section" id="accounts">
+    <div class="dash-heading"><div><h2>Registered accounts</h2><p>{{ users|length }} account{{ '' if users|length == 1 else 's' }} on the platform.</p></div></div>
+    <div class="table-scroll">
+      <table class="admin-table">
+        <thead><tr><th>User</th><th>Recovery email</th><th>Account type</th><th>Account help</th></tr></thead>
+        <tbody>
+        {% for account in users %}
+          <tr>
+            <td><span class="user-avatar">{{ account['username'][:1]|upper }}</span>{{ account['username'] }}{% if account['password_reset_required'] %}<div class="reporter-label">Password change required</div>{% endif %}</td>
+            <td>{{ account['email'] or 'Not added' }}</td>
+            <td>{{ 'Administrator' if account['role']=='admin' else 'Student' }}</td>
+            <td>{% if account['role']=='student' %}<form method="post" action="{{ url_for('admin_reset_student_password', uid=account['id']) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="btn-secondary" type="submit">Issue temporary password</button></form>{% else %}<span class="item-meta">Use email recovery</span>{% endif %}</td>
+          </tr>
+        {% else %}
+          <tr><td colspan="4" class="item-meta">No accounts found.</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+</div>
+{% endblock %}

@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+{% block body %}
+<section class="notifications-page">
+  <header class="notifications-hero">
+    <div>
+      <div class="dashboard-kicker">Updates center</div>
+      <h1>Your notifications</h1>
+      <p>Stay up to date on your reports, item claims, and account activity.</p>
+    </div>
+    <div class="notifications-hero-mark" aria-hidden="true">◎</div>
+  </header>
+
+  <section class="notification-summary" aria-label="Notification totals">
+    <article><span>Total updates</span><strong>{{ counts['total_count'] }}</strong></article>
+    <article><span>Unread</span><strong>{{ counts['unread_count'] }}</strong></article>
+    <article><span>Read</span><strong>{{ counts['read_count'] }}</strong></article>
+  </section>
+
+  <section class="notification-panel">
+    <div class="notification-toolbar">
+      <nav class="notification-filters" aria-label="Filter notifications">
+        <a class="{{ 'active' if current_filter == 'all' else '' }}" href="{{ url_for('notifications', filter='all') }}">All <span>{{ counts['total_count'] }}</span></a>
+        <a class="{{ 'active' if current_filter == 'unread' else '' }}" href="{{ url_for('notifications', filter='unread') }}">Unread <span>{{ counts['unread_count'] }}</span></a>
+        <a class="{{ 'active' if current_filter == 'read' else '' }}" href="{{ url_for('notifications', filter='read') }}">Read <span>{{ counts['read_count'] }}</span></a>
+      </nav>
+      <div class="notification-actions">
+        {% if counts['unread_count'] %}
+          <form method="post" action="{{ url_for('mark_all_notifications_read') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="filter" value="{{ current_filter }}">
+            <button class="btn-secondary" type="submit">Mark all read</button>
+          </form>
+        {% endif %}
+        {% if counts['total_count'] %}
+          <form method="post" action="{{ url_for('clear_all_notifications') }}" onsubmit="return confirm('Clear all your notifications? This cannot be undone.')">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="filter" value="{{ current_filter }}">
+            <button class="notification-clear-all" type="submit">Clear all</button>
+          </form>
+        {% endif %}
+      </div>
+    </div>
+
+    {% if rows %}
+      <div class="notification-list">
+        {% for n in rows %}
+          <article class="notification-card {{ 'unread' if not n['seen'] else '' }}">
+            <div class="notification-icon" aria-hidden="true">{{ '!' if not n['seen'] else '✓' }}</div>
+            <div class="notification-content">
+              <p>{{ n['message'] }}</p>
+              <time>{{ n['created'] }}</time>
+            </div>
+            <span class="notification-state {{ 'unread' if not n['seen'] else '' }}">{{ 'Unread' if not n['seen'] else 'Read' }}</span>
+            <div class="notification-row-actions">
+              {% if not n['seen'] %}
+                <form method="post" action="{{ url_for('mark_notification_read', notification_id=n['id']) }}">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="filter" value="{{ current_filter }}">
+                  <button class="btn-secondary" type="submit">Mark read</button>
+                </form>
+              {% endif %}
+              <form method="post" action="{{ url_for('clear_notification', notification_id=n['id']) }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="filter" value="{{ current_filter }}">
+                <button class="notification-clear" type="submit" aria-label="Clear notification">Clear</button>
+              </form>
+            </div>
+          </article>
+        {% endfor %}
+      </div>
+    {% elif counts['total_count'] == 0 %}
+      <div class="notification-empty">
+        <span class="notification-empty-icon" aria-hidden="true">◎</span>
+        <h2>No notifications yet</h2>
+        <p>Updates about your reports and claims will appear here.</p>
+      </div>
+    {% else %}
+      <div class="notification-empty">
+        <span class="notification-empty-icon" aria-hidden="true">✓</span>
+        <h2>No {{ current_filter }} notifications</h2>
+        <p>Try a different filter to see your other updates.</p>
+      </div>
+    {% endif %}
+  </section>
+</section>
+{% endblock %}

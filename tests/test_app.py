@@ -1,0 +1,1303 @@
+from io import BytesIO
+import os
+import re
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import urlparse
+
+import app as application
+from PIL import Image
+from werkzeug.security import check_password_hash
+
+
+class ApplicationTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        application.DB = Path(self.tempdir.name) / "campus.db"
+        application.LEGACY_DATA = Path(self.tempdir.name) / "items.json"
+        application.UPLOAD_FOLDER = Path(self.tempdir.name) / "uploads"
+        application.CLAIM_PROOF_FOLDER = Path(self.tempdir.name) / "claim-proofs"
+        application.login_attempts.clear()
+        application.init()
+        application.load()
+        application.app.config.update(TESTING=True)
+        self.client = application.app.test_client()
+
+    def tearDown(self):
+        self.tempdir.cleanup()
+
+    def csrf(self):
+        with self.client.session_transaction() as session:
+            return session.setdefault("csrf_token", "test-csrf")
+
+    def register(self, username="student1", password="StrongPass123", email=None):
+        email = email or f"{username}@example.edu"
+        return self.client.post(
+            "/register",
+            data={
+                "csrf_token": self.csrf(),
+                "username": username,
+                "password": password,
+                "email": email,
+            },
+        )
+
+    def login(self, username="student1", password="StrongPass123"):
+        return self.client.post(
+            "/login",
+            data={
+                "csrf_token": self.csrf(),
+                "username": username,
+                "password": password,
+            },
+        )
+
+    def add_item(self, item_id="ITEM001", status="Found", photo=None):
+        data = {
+            "csrf_token": self.csrf(),
+            "item_id": item_id,
+            "name": "Blue laptop",
+            "category": "Electronics",
+            "status": status,
+            "description": "Blue laptop with campus sticker",
+            "location": "Library",
+            "date_reported": "2026-11-28",
+            "contact": "private@example.edu",
+        }
+        if photo:
+            data["photo"] = photo
+        return self.client.post(
+            "/add",
+            data=data,
+            content_type="multipart/form-data" if photo else None,
+        )
+
+    def submit_claim(self, item_id, message):
+        proof = BytesIO()
+        Image.new("RGB", (20, 12), color="navy").save(proof, format="PNG")
+        proof.seek(0)
+        return self.client.post(
+            f"/claim/{item_id}",
+            data={
+                "csrf_token": self.csrf(),
+                "message": message,
+                "proof_image": (proof, "proof.png"),
+            },
+            content_type="multipart/form-data",
+        )
+
+    def test_registration_login_and_access_control(self):
+        response = self.register()
+        self.assertEqual(response.status_code, 302)
+        response = self.login()
+        self.assertEqual(response.status_code, 302)
+        response = self.client.get("/admin")
+        self.assertEqual(response.status_code, 403)
+
+    def test_notifications_filter_read_and_clear_are_account_scoped(self):
+        self.register()
+        self.login()
+        with application.database() as connection:
+            student_id = connection.execute(
+                "SELECT id FROM users WHERE username='student1'"
+            ).fetchone()["id"]
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin'"
+            ).fetchone()["id"]
+            unread_id = connection.execute(
+                """
+                INSERT INTO notifications(user_id,message,created,seen)
+                VALUES(?,?,?,0)
+                """,
+                (student_id, "Student unread update", "2026-11-29T00:01:00"),
+            ).lastrowid
+            read_id = connection.execute(
+                """
+                INSERT INTO notifications(user_id,message,created,seen)
+                VALUES(?,?,?,1)
+                """,
+                (student_id, "Student read update", "2026-11-29T00:00:00"),
+            ).lastrowid
+            admin_notification_id = connection.execute(
+                """
+                INSERT INTO notifications(user_id,message,created,seen)
+                VALUES(?,?,?,0)
+                """,
+                (admin_id, "Admin-only update", "2026-11-29T00:02:00"),
+            ).lastrowid
+
+        unread_page = self.client.get("/notifications?filter=unread")
+        self.assertEqual(unread_page.status_code, 200)
+        self.assertIn(b"Student unread update", unread_page.data)
+        self.assertNotIn(b"Student read update", unread_page.data)
+        self.assertNotIn(b"Admin-only update", unread_page.data)
+        with application.database() as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT seen FROM notifications WHERE id=?",
+                    (unread_id,),
+                ).fetchone()["seen"],
+                0,
+            )
+
+        read_page = self.client.get("/notifications?filter=read")
+        self.assertIn(b"Student read update", read_page.data)
+        self.assertNotIn(b"Student unread update", read_page.data)
+        self.assertEqual(
+            self.client.get("/notifications?filter=invalid").status_code,
+            400,
+        )
+
+        response = self.client.post(
+            f"/notifications/{unread_id}/read",
+            data={"csrf_token": self.csrf(), "filter": "unread"},
+        )
+        self.assertEqual(response.status_code, 302)
+        read_page = self.client.get("/notifications?filter=read")
+        self.assertIn(b"Student unread update", read_page.data)
+
+        response = self.client.post(
+            f"/notifications/{admin_notification_id}/clear",
+            data={"csrf_token": self.csrf(), "filter": "all"},
+        )
+        self.assertEqual(response.status_code, 404)
+        self.client.post(
+            f"/notifications/{read_id}/clear",
+            data={"csrf_token": self.csrf(), "filter": "read"},
+        )
+        self.client.post(
+            "/notifications/clear",
+            data={"csrf_token": self.csrf(), "filter": "all"},
+        )
+        with application.database() as connection:
+            remaining = connection.execute(
+                "SELECT id,message FROM notifications"
+            ).fetchall()
+        self.assertEqual(
+            [(row["id"], row["message"]) for row in remaining],
+            [(admin_notification_id, "Admin-only update")],
+        )
+
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+        admin_page = self.client.get("/notifications")
+        self.assertIn(b"Admin-only update", admin_page.data)
+        self.assertNotIn(b"Student unread update", admin_page.data)
+        response = self.client.post(
+            "/notifications/clear",
+            data={"csrf_token": self.csrf(), "filter": "all"},
+        )
+        self.assertEqual(response.status_code, 302)
+        with application.database() as connection:
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM notifications").fetchone()[0],
+                0,
+            )
+
+    def test_student_dashboard_explains_when_no_claimable_items_exist(self):
+        self.register()
+        self.login()
+        response = self.client.get("/")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"Found items you can claim", response.data)
+        self.assertIn(b"No Found reports from another student", response.data)
+        self.assertIn(b"Claim a found item", response.data)
+
+    def test_student_sees_why_another_students_lost_report_is_not_claimable(self):
+        self.register("owner", "OwnerPass123")
+        self.login("owner", "OwnerPass123")
+        self.add_item(status="Lost")
+        self.client.post("/logout", data={"csrf_token": self.csrf()})
+
+        self.register("claimer", "ClaimerPass123")
+        self.login("claimer", "ClaimerPass123")
+        response = self.client.get("/")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"If you have physically found this item", response.data)
+        self.assertNotIn(b"Request to claim", response.data)
+
+    def test_password_visibility_controls_and_auth_design_assets(self):
+        response = self.client.get("/login")
+        html = response.get_data(as_text=True)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("auth-layout", html)
+        self.assertIn('data-password-toggle="password"', html)
+        self.assertIn("password-toggle.js", html)
+
+        css = self.client.get("/static/dashboard.css")
+        notifications_css = self.client.get("/static/notifications.css")
+        script = self.client.get("/static/password-toggle.js")
+        self.assertEqual(css.status_code, 200)
+        css_content = css.data
+        self.assertIn(b".auth-layout", css_content)
+        self.assertEqual(notifications_css.status_code, 200)
+        self.assertIn(b".notifications-page", notifications_css.data)
+        self.assertEqual(script.status_code, 200)
+        script_content = script.data
+        self.assertIn(b'aria-pressed', script_content)
+        css.close()
+        notifications_css.close()
+        script.close()
+
+        self.register()
+        self.login()
+        profile = self.client.get("/profile")
+        self.assertEqual(profile.status_code, 200)
+        self.assertEqual(profile.get_data(as_text=True).count("data-password-toggle="), 4)
+
+    def test_registration_accepts_eight_characters_and_rejects_seven(self):
+        response = self.register("eightchar", "Strong1A")
+        self.assertEqual(response.status_code, 302)
+
+        response = self.register("sevenchr", "Short1A")
+        self.assertEqual(response.status_code, 200)
+        with application.database() as connection:
+            account = connection.execute(
+                "SELECT id FROM users WHERE username='sevenchr'"
+            ).fetchone()
+        self.assertIsNone(account)
+
+    def test_student_and_admin_profiles_can_change_password(self):
+        self.register()
+        self.login()
+        profile = self.client.get("/profile")
+        self.assertEqual(profile.status_code, 200)
+        self.assertIn(b"Student", profile.data)
+
+        invalid = {
+            "csrf_token": self.csrf(),
+            "current_password": "wrong-current",
+            "new_password": "NewStrongPass456",
+            "confirm_password": "NewStrongPass456",
+        }
+        response = self.client.post("/profile", data=invalid)
+        self.assertEqual(response.status_code, 200)
+
+        mismatch = dict(invalid)
+        mismatch["current_password"] = "StrongPass123"
+        mismatch["new_password"] = "Short1A"
+        mismatch["confirm_password"] = "Short1A"
+        response = self.client.post("/profile", data=mismatch)
+        self.assertEqual(response.status_code, 200)
+
+        mismatch["new_password"] = "NewPass1"
+        mismatch["confirm_password"] = "OtherPass1"
+        response = self.client.post("/profile", data=mismatch)
+        self.assertEqual(response.status_code, 200)
+
+        update = dict(mismatch)
+        update["confirm_password"] = "NewPass1"
+        response = self.client.post("/profile", data=update)
+        self.assertEqual(response.status_code, 302)
+        with application.database() as connection:
+            student_hash = connection.execute(
+                "SELECT password FROM users WHERE username='student1'"
+            ).fetchone()["password"]
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin'"
+            ).fetchone()["id"]
+        self.assertTrue(check_password_hash(student_hash, "NewPass1"))
+
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+        admin_profile = self.client.get("/profile")
+        self.assertEqual(admin_profile.status_code, 200)
+        self.assertIn(b"Administrator", admin_profile.data)
+
+    def test_profile_can_update_recovery_email(self):
+        self.register()
+        self.login()
+        response = self.client.post(
+            "/profile",
+            data={
+                "csrf_token": self.csrf(),
+                "action": "update_email",
+                "email": "new-address@example.edu",
+                "current_password": "StrongPass123",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        with application.database() as connection:
+            email = connection.execute(
+                "SELECT email FROM users WHERE username='student1'"
+            ).fetchone()["email"]
+        self.assertEqual(email, "new-address@example.edu")
+
+    def test_email_password_recovery_link_is_one_use(self):
+        self.register()
+        mail_environment = {
+            "PUBLIC_BASE_URL": "http://testserver",
+            "SMTP_HOST": "smtp.example.edu",
+            "SMTP_PORT": "587",
+            "SMTP_USERNAME": "",
+            "SMTP_PASSWORD": "",
+            "SMTP_USE_TLS": "true",
+            "SMTP_FROM_EMAIL": "lostfound@example.edu",
+        }
+        with patch.dict(os.environ, mail_environment), patch.object(
+            application, "send_password_reset_email"
+        ) as send_email:
+            response = self.client.post(
+                "/forgot-password",
+                data={
+                    "csrf_token": self.csrf(),
+                    "email": "student1@example.edu",
+                },
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertIn(b"If an account uses that email", response.data)
+            send_email.assert_called_once()
+
+            reset_path = urlparse(send_email.call_args.args[1]).path
+            token = reset_path.rsplit("/", 1)[-1]
+            with application.database() as connection:
+                token_hash = connection.execute(
+                    "SELECT token_hash FROM password_reset_tokens"
+                ).fetchone()["token_hash"]
+            self.assertEqual(token_hash, application.reset_token_hash(token))
+            self.assertNotEqual(token_hash, token)
+
+            response = self.client.get(reset_path)
+            self.assertEqual(response.status_code, 200)
+            response = self.client.post(
+                reset_path,
+                data={
+                    "csrf_token": self.csrf(),
+                    "password": "RecoveredPass456",
+                    "confirm_password": "RecoveredPass456",
+                },
+            )
+            self.assertEqual(response.status_code, 302)
+
+        with application.database() as connection:
+            account = connection.execute(
+                "SELECT password FROM users WHERE username='student1'"
+            ).fetchone()
+            token_count = connection.execute(
+                "SELECT COUNT(*) FROM password_reset_tokens"
+            ).fetchone()[0]
+        self.assertTrue(check_password_hash(account["password"], "RecoveredPass456"))
+        self.assertEqual(token_count, 0)
+        self.assertEqual(self.client.get(reset_path).status_code, 400)
+
+    def test_admin_can_issue_student_temporary_password_and_force_change(self):
+        self.register()
+        with application.database() as connection:
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin'"
+            ).fetchone()["id"]
+            student_id = connection.execute(
+                "SELECT id FROM users WHERE username='student1'"
+            ).fetchone()["id"]
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+            session["csrf_token"] = "admin-reset-token"
+
+        dashboard = self.client.get("/admin")
+        self.assertIn(b"student1@example.edu", dashboard.data)
+        self.assertIn(b"Issue temporary password", dashboard.data)
+        response = self.client.post(
+            f"/admin/user/{student_id}/reset-password",
+            data={"csrf_token": "admin-reset-token"},
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response.location.endswith("/admin"))
+        self.assertNotIn("#", response.location)
+        dashboard = self.client.get("/admin")
+        temporary_password_match = re.search(
+            rb"Temporary password for student1: ([A-Za-z0-9_-]+)\.",
+            dashboard.data,
+        )
+        self.assertIsNotNone(temporary_password_match)
+        temporary_password = temporary_password_match.group(1).decode("ascii")
+        with application.database() as connection:
+            required = connection.execute(
+                "SELECT password_reset_required FROM users WHERE id=?",
+                (student_id,),
+            ).fetchone()["password_reset_required"]
+        self.assertEqual(required, 1)
+
+        student_client = application.app.test_client()
+        student_client.get("/login")
+        with student_client.session_transaction() as session:
+            csrf_token = session["csrf_token"]
+        response = student_client.post(
+            "/login",
+            data={
+                "csrf_token": csrf_token,
+                "username": "student1",
+                "password": temporary_password,
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response.location.endswith("/profile"))
+        with student_client.session_transaction() as session:
+            csrf_token = session["csrf_token"]
+        response = student_client.get("/")
+        self.assertTrue(response.location.endswith("/profile"))
+        response = student_client.post(
+            "/profile",
+            data={
+                "csrf_token": csrf_token,
+                "action": "change_password",
+                "current_password": temporary_password,
+                "new_password": "ChangedStudent1",
+                "confirm_password": "ChangedStudent1",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        with application.database() as connection:
+            required = connection.execute(
+                "SELECT password_reset_required FROM users WHERE id=?",
+                (student_id,),
+            ).fetchone()["password_reset_required"]
+        self.assertEqual(required, 0)
+
+    def test_post_requires_csrf_token(self):
+        response = self.client.post("/register", data={"username": "student1", "password": "StrongPass123"})
+        self.assertEqual(response.status_code, 400)
+
+    def test_item_crud_and_invalid_status_validation(self):
+        self.register()
+        self.login()
+        response = self.add_item()
+        self.assertEqual(response.status_code, 302)
+        self.assertIsNotNone(application.items.search("ITEM001"))
+
+        self.assertEqual(self.client.get("/edit/ITEM001").status_code, 403)
+        response = self.client.post(
+            "/edit/ITEM001",
+            data={
+                "csrf_token": self.csrf(),
+                "name": "Blue laptop",
+                "category": "Electronics",
+                "status": "Unknown",
+                "description": "Blue laptop",
+                "location": "Library",
+                "date_reported": "2026-11-28",
+                "contact": "private@example.edu",
+            },
+        )
+        self.assertEqual(response.status_code, 403)
+        response = self.client.post(
+            "/delete/ITEM001",
+            data={"csrf_token": self.csrf()},
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(application.items.search("ITEM001")["status"], "Found")
+
+        with application.database() as connection:
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin'"
+            ).fetchone()["id"]
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+            session["csrf_token"] = "admin-edit-token"
+        response = self.client.post(
+            "/edit/ITEM001",
+            data={
+                "csrf_token": "admin-edit-token",
+                "name": "Blue laptop",
+                "category": "Electronics",
+                "status": "Unknown",
+                "description": "Blue laptop",
+                "location": "Library",
+                "date_reported": "2026-11-28",
+                "contact": "private@example.edu",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(application.items.search("ITEM001")["status"], "Found")
+        response = self.client.post(
+            "/delete/ITEM001",
+            data={"csrf_token": "admin-edit-token"},
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertIsNone(application.items.search("ITEM001"))
+    def test_students_can_mark_lost_reports_found_and_notify_reporter(self):
+        self.register("owner", "OwnerPass123")
+        self.login("owner", "OwnerPass123")
+        self.add_item(item_id="ITEM001", status="Lost")
+        self.add_item(item_id="ITEM002", status="Lost")
+        with application.database() as connection:
+            owner_id = connection.execute(
+                "SELECT id FROM users WHERE username='owner'"
+            ).fetchone()["id"]
+        dashboard = self.client.get("/")
+        self.assertIn(b"I found this item", dashboard.data)
+        self.assertNotIn(b'href="/edit/ITEM001"', dashboard.data)
+        self.assertNotIn(b'action="/delete/ITEM001"', dashboard.data)
+
+        self.client.post("/logout", data={"csrf_token": self.csrf()})
+        self.register("finder", "FinderPass123")
+        self.login("finder", "FinderPass123")
+        dashboard = self.client.get("/")
+        self.assertIn(b"I found this item", dashboard.data)
+        response = self.client.post(
+            "/item/ITEM001/found",
+            data={"csrf_token": self.csrf()},
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(application.items.search("ITEM001")["status"], "Found")
+        with application.database() as connection:
+            notification = connection.execute(
+                """
+                SELECT message FROM notifications
+                WHERE user_id=? AND item_id=?
+                  AND message LIKE '%marked item ITEM001 as found%'
+                """,
+                (owner_id, "ITEM001"),
+            ).fetchone()
+        self.assertEqual(
+            notification["message"],
+            "Another student marked item ITEM001 as found.",
+        )
+
+        self.client.post("/logout", data={"csrf_token": self.csrf()})
+        self.login("owner", "OwnerPass123")
+        response = self.client.post(
+            "/item/ITEM002/found",
+            data={"csrf_token": self.csrf()},
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(application.items.search("ITEM002")["status"], "Found")
+        with application.database() as connection:
+            status = connection.execute(
+                "SELECT status FROM items WHERE item_id='ITEM002'"
+            ).fetchone()["status"]
+        self.assertEqual(status, "Found")
+
+    def test_claim_requires_private_proof_photo(self):
+        self.register("owner", "OwnerPass123")
+        self.login("owner", "OwnerPass123")
+        self.add_item()
+        self.client.post("/logout", data={"csrf_token": self.csrf()})
+
+        self.register("claimer", "ClaimerPass123")
+        self.login("claimer", "ClaimerPass123")
+        missing_photo = self.client.post(
+            "/claim/ITEM001",
+            data={
+                "csrf_token": self.csrf(),
+                "message": "I can identify the sticker.",
+            },
+            follow_redirects=True,
+        )
+        self.assertIn(b"Upload a proof photo", missing_photo.data)
+
+        invalid_photo = BytesIO(b"not an image")
+        invalid = self.client.post(
+            "/claim/ITEM001",
+            data={
+                "csrf_token": self.csrf(),
+                "message": "I can identify the sticker.",
+                "proof_image": (invalid_photo, "proof.png"),
+            },
+            content_type="multipart/form-data",
+            follow_redirects=True,
+        )
+        self.assertIn(b"not a valid supported image", invalid.data)
+
+        response = self.submit_claim("ITEM001", "I can identify the sticker.")
+        self.assertEqual(response.status_code, 302)
+        with application.database() as connection:
+            claim = connection.execute(
+                "SELECT id,proof_image_path FROM claims WHERE item_id='ITEM001'"
+            ).fetchone()
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin'"
+            ).fetchone()["id"]
+        proof_file = application.CLAIM_PROOF_FOLDER / claim["proof_image_path"]
+        self.assertTrue(proof_file.is_file())
+        self.assertFalse((application.UPLOAD_FOLDER / claim["proof_image_path"]).exists())
+        self.assertEqual(
+            self.client.get(f"/admin/claim/{claim['id']}/proof").status_code,
+            403,
+        )
+
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+        proof_response = self.client.get(f"/admin/claim/{claim['id']}/proof")
+        self.assertEqual(proof_response.status_code, 200)
+        self.assertEqual(proof_response.mimetype, "image/jpeg")
+        self.assertEqual(proof_response.headers["Cache-Control"], "private, no-store")
+        proof_response.close()
+
+    def test_existing_claim_table_migrates_for_proof_and_pickup_location(self):
+        legacy_db = Path(self.tempdir.name) / "legacy.db"
+        connection = sqlite3.connect(legacy_db)
+        try:
+            connection.execute(
+                """
+                CREATE TABLE claims(
+                    id INTEGER PRIMARY KEY,
+                    item_id TEXT NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    message TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'Pending',
+                    UNIQUE(item_id,user_id)
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO claims(item_id,user_id,message,status)
+                VALUES('OLD001',2,'Legacy proof details','Pending')
+                """
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        original_db = application.DB
+        application.DB = legacy_db
+        try:
+            application.init()
+        finally:
+            application.DB = original_db
+
+        connection = sqlite3.connect(legacy_db)
+        try:
+            columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(claims)")
+            }
+            claim = connection.execute(
+                "SELECT message,proof_image_path,pickup_location,collected_at FROM claims"
+            ).fetchone()
+        finally:
+            connection.close()
+        self.assertIn("proof_image_path", columns)
+        self.assertIn("pickup_location", columns)
+        self.assertIn("collected_at", columns)
+        self.assertEqual(claim, ("Legacy proof details", None, None, None))
+
+    def test_admin_can_mark_any_lost_item_found_and_notify_reporter(self):
+        self.register("owner", "OwnerPass123")
+        self.login("owner", "OwnerPass123")
+        self.add_item(status="Lost")
+        with application.database() as connection:
+            owner_id = connection.execute(
+                "SELECT id FROM users WHERE username='owner'"
+            ).fetchone()["id"]
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin'"
+            ).fetchone()["id"]
+
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+            session["csrf_token"] = "admin-found-token"
+        dashboard = self.client.get("/admin")
+        self.assertIn(b"Mark as found", dashboard.data)
+        response = self.client.post(
+            "/item/ITEM001/found",
+            data={"csrf_token": "admin-found-token"},
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(application.items.search("ITEM001")["status"], "Found")
+        with application.database() as connection:
+            notification = connection.execute(
+                "SELECT message FROM notifications WHERE user_id=? AND item_id=?",
+                (owner_id, "ITEM001"),
+            ).fetchone()
+        self.assertIn("marked item ITEM001 as found", notification["message"])
+
+    def test_duplicate_claim_is_rejected(self):
+        self.register("owner", "OwnerPass123")
+        self.login("owner", "OwnerPass123")
+        self.add_item()
+        self.client.post(
+            "/logout",
+            data={"csrf_token": self.csrf()},
+        )
+
+        self.register("claimer", "ClaimerPass123")
+        self.login("claimer", "ClaimerPass123")
+        self.assertEqual(
+            self.submit_claim("ITEM001", "It has my campus sticker").status_code,
+            302,
+        )
+        self.assertEqual(
+            self.submit_claim("ITEM001", "It has my campus sticker").status_code,
+            302,
+        )
+
+        with application.database() as connection:
+            count = connection.execute(
+                "SELECT COUNT(*) FROM claims WHERE item_id='ITEM001'"
+            ).fetchone()[0]
+        self.assertEqual(count, 1)
+
+    def test_admin_can_filter_and_review_claims(self):
+        self.register("owner", "OwnerPass123")
+        self.login("owner", "OwnerPass123")
+        self.add_item(item_id="ITEM001")
+        self.add_item(item_id="ITEM002")
+        self.client.post("/logout", data={"csrf_token": self.csrf()})
+
+        self.register("claimer", "ClaimerPass123")
+        self.login("claimer", "ClaimerPass123")
+        item_board = self.client.get("/")
+        self.assertIn(b"Request to claim", item_board.data)
+        self.assertIn(
+            b'name="proof_image" accept="image/jpeg,image/png,image/webp" required',
+            item_board.data,
+        )
+        first_claim = self.submit_claim("ITEM001", "I can identify the first item.")
+        second_claim = self.submit_claim("ITEM002", "I can identify the second item.")
+        self.assertEqual(first_claim.status_code, 302)
+        self.assertEqual(second_claim.status_code, 302)
+        self.client.post("/logout", data={"csrf_token": self.csrf()})
+        self.register("secondclaimer", "SecondPass123")
+        self.login("secondclaimer", "SecondPass123")
+        competing_claim = self.submit_claim(
+            "ITEM001",
+            "I can identify the first item too.",
+        )
+        self.assertEqual(competing_claim.status_code, 302)
+        with application.database() as connection:
+            claim_ids = {
+                (row["item_id"], row["username"]): row["id"]
+                for row in connection.execute(
+                    """
+                    SELECT claims.id,claims.item_id,users.username
+                    FROM claims JOIN users ON users.id=claims.user_id
+                    """
+                ).fetchall()
+            }
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin'"
+            ).fetchone()["id"]
+            claimer_id = connection.execute(
+                "SELECT id FROM users WHERE username='claimer'"
+            ).fetchone()["id"]
+            second_claimer_id = connection.execute(
+                "SELECT id FROM users WHERE username='secondclaimer'"
+            ).fetchone()["id"]
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+            session["csrf_token"] = "claim-review-token"
+
+        pending = self.client.get("/admin?claim_status=Pending")
+        self.assertIn(b"Showing 3 requests", pending.data)
+        self.assertIn(b"I can identify the first item.", pending.data)
+        self.assertIn(b"I can identify the second item.", pending.data)
+        self.assertIn(b"I can identify the first item too.", pending.data)
+        self.assertIn(b"Approve claim", pending.data)
+        self.assertIn(b"Reject", pending.data)
+        self.assertIn(b"Claimant\xe2\x80\x99s proof photo", pending.data)
+        proof_url = f"/admin/claim/{claim_ids[('ITEM001', 'claimer')]}/proof"
+        proof_response = self.client.get(proof_url)
+        self.assertEqual(proof_response.status_code, 200)
+        proof_response.close()
+
+        response = self.client.post(
+            f"/admin/claim/{claim_ids[('ITEM001', 'claimer')]}/Approved",
+            data={"csrf_token": "claim-review-token"},
+        )
+        self.assertEqual(response.status_code, 302)
+        with application.database() as connection:
+            status = connection.execute(
+                "SELECT status FROM claims WHERE id=?",
+                (claim_ids[("ITEM001", "claimer")],),
+            ).fetchone()["status"]
+        self.assertEqual(status, "Pending")
+
+        response = self.client.post(
+            f"/admin/claim/{claim_ids[('ITEM001', 'claimer')]}/Approved",
+            data={
+                "csrf_token": "claim-review-token",
+                "pickup_location": "Campus security desk",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        pending = self.client.get("/admin?claim_status=Pending")
+        self.assertIn(b"Showing 1 request", pending.data)
+        self.assertIn(b"I can identify the second item.", pending.data)
+        self.assertNotIn(b"I can identify the first item.", pending.data)
+        self.assertNotIn(b"I can identify the first item too.", pending.data)
+
+        response = self.client.post(
+            f"/admin/claim/{claim_ids[('ITEM002', 'claimer')]}/Rejected",
+            data={"csrf_token": "claim-review-token"},
+        )
+        self.assertEqual(response.status_code, 302)
+
+        approved = self.client.get("/admin?claim_status=Approved")
+        rejected = self.client.get("/admin?claim_status=Rejected")
+        pending = self.client.get("/admin?claim_status=Pending")
+        self.assertIn(b"Showing 1 request", approved.data)
+        self.assertIn(b"I can identify the first item.", approved.data)
+        self.assertIn(b"Showing 2 requests", rejected.data)
+        self.assertIn(b"I can identify the second item.", rejected.data)
+        self.assertIn(b"I can identify the first item too.", rejected.data)
+        self.assertIn(b"Pickup location: Campus security desk", approved.data)
+        self.assertIn(b"Showing 0 requests", pending.data)
+
+        with application.database() as connection:
+            statuses = {
+                (row["item_id"], row["username"]): row["status"]
+                for row in connection.execute(
+                    """
+                    SELECT claims.item_id,claims.status,users.username
+                    FROM claims JOIN users ON users.id=claims.user_id
+                    """
+                ).fetchall()
+            }
+            item_statuses = {
+                row["item_id"]: row["status"]
+                for row in connection.execute(
+                    "SELECT item_id,status FROM items"
+                ).fetchall()
+            }
+            notification_count = connection.execute(
+                "SELECT COUNT(*) FROM notifications WHERE user_id=?",
+                (claimer_id,),
+            ).fetchone()[0]
+            second_notification_count = connection.execute(
+                "SELECT COUNT(*) FROM notifications WHERE user_id=?",
+                (second_claimer_id,),
+            ).fetchone()[0]
+            approved_notification = connection.execute(
+                """
+                SELECT message FROM notifications
+                WHERE user_id=? AND message LIKE '%approved%'
+                """,
+                (claimer_id,),
+            ).fetchone()["message"]
+        self.assertEqual(
+            statuses,
+            {
+                ("ITEM001", "claimer"): "Approved",
+                ("ITEM001", "secondclaimer"): "Rejected",
+                ("ITEM002", "claimer"): "Rejected",
+            },
+        )
+        self.assertEqual(item_statuses["ITEM001"], "Claimed")
+        self.assertEqual(item_statuses["ITEM002"], "Found")
+        self.assertEqual(notification_count, 2)
+        self.assertEqual(second_notification_count, 1)
+        self.assertIn("Campus security desk", approved_notification)
+
+    def test_rejected_claim_does_not_prevent_other_students_from_claiming(self):
+        self.register("owner", "OwnerPass123")
+        self.login("owner", "OwnerPass123")
+        self.add_item(status="Found")
+        self.client.post("/logout", data={"csrf_token": self.csrf()})
+
+        self.register("firstclaimer", "FirstPass123")
+        self.login("firstclaimer", "FirstPass123")
+        self.submit_claim("ITEM001", "I can identify the sticker.")
+        with application.database() as connection:
+            claim_id = connection.execute(
+                "SELECT id FROM claims WHERE item_id='ITEM001'"
+            ).fetchone()["id"]
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin'"
+            ).fetchone()["id"]
+
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+            session["csrf_token"] = "reject-then-claim-csrf"
+        response = self.client.post(
+            f"/admin/claim/{claim_id}/Rejected",
+            data={
+                "csrf_token": "reject-then-claim-csrf",
+                "claim_status": "Pending",
+            },
+            follow_redirects=True,
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"item remains available for other students to claim", response.data)
+        self.assertEqual(application.items.search("ITEM001")["status"], "Found")
+
+        self.client.post(
+            "/logout",
+            data={"csrf_token": "reject-then-claim-csrf"},
+        )
+        self.register("secondclaimer", "SecondPass123")
+        self.login("secondclaimer", "SecondPass123")
+        dashboard = self.client.get("/")
+        self.assertIn(b"Request to claim", dashboard.data)
+        self.assertEqual(
+            self.submit_claim("ITEM001", "I can identify a different detail.").status_code,
+            302,
+        )
+        with application.database() as connection:
+            statuses = {
+                row["username"]: row["status"]
+                for row in connection.execute(
+                    """
+                    SELECT users.username,claims.status
+                    FROM claims JOIN users ON users.id=claims.user_id
+                    WHERE claims.item_id='ITEM001'
+                    """
+                ).fetchall()
+            }
+        self.assertEqual(
+            statuses,
+            {"firstclaimer": "Rejected", "secondclaimer": "Pending"},
+        )
+
+    def test_admin_can_delete_approved_claim_item_after_collection(self):
+        self.register("owner", "OwnerPass123")
+        self.login("owner", "OwnerPass123")
+        self.add_item(status="Found")
+        self.client.post("/logout", data={"csrf_token": self.csrf()})
+
+        self.register("claimer", "ClaimerPass123")
+        self.login("claimer", "ClaimerPass123")
+        self.submit_claim("ITEM001", "I can identify the sticker.")
+        with application.database() as connection:
+            claim = connection.execute(
+                "SELECT id,proof_image_path FROM claims WHERE item_id='ITEM001'"
+            ).fetchone()
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin'"
+            ).fetchone()["id"]
+        proof_file = application.CLAIM_PROOF_FOLDER / claim["proof_image_path"]
+        self.assertTrue(proof_file.is_file())
+
+        response = self.client.post(
+            f"/admin/claim/{claim['id']}/collected",
+            data={"csrf_token": self.csrf()},
+        )
+        self.assertEqual(response.status_code, 403)
+
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+            session["csrf_token"] = "collection-csrf-token"
+        response = self.client.post(
+            f"/admin/claim/{claim['id']}/collected",
+            data={"csrf_token": "collection-csrf-token"},
+        )
+        self.assertEqual(response.status_code, 302)
+        with application.database() as connection:
+            pending_claim = connection.execute(
+                "SELECT status,collected_at FROM claims WHERE id=?",
+                (claim["id"],),
+            ).fetchone()
+        self.assertEqual(
+            (pending_claim["status"], pending_claim["collected_at"]),
+            ("Pending", None),
+        )
+
+        response = self.client.post(
+            f"/admin/claim/{claim['id']}/Approved",
+            data={
+                "csrf_token": "collection-csrf-token",
+                "claim_status": "Pending",
+                "pickup_location": "Campus security desk",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        response = self.client.post(
+            "/delete/ITEM001",
+            data={"csrf_token": "collection-csrf-token"},
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertIsNotNone(application.items.search("ITEM001"))
+        response = self.client.post(
+            f"/admin/claim/{claim['id']}/delete-item",
+            data={"csrf_token": "collection-csrf-token"},
+        )
+        self.assertEqual(response.status_code, 403)
+
+        response = self.client.post(
+            f"/admin/claim/{claim['id']}/collected",
+            data={
+                "csrf_token": "collection-csrf-token",
+                "claim_status": "Approved",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        collected = self.client.get("/admin?claim_status=Collected")
+        self.assertIn(b"Collected (1)", collected.data)
+        self.assertIn(b"Delete collected item", collected.data)
+        with application.database() as connection:
+            collected_at = connection.execute(
+                "SELECT collected_at FROM claims WHERE id=?",
+                (claim["id"],),
+            ).fetchone()["collected_at"]
+        self.assertIsNotNone(collected_at)
+
+        response = self.client.post(
+            f"/admin/claim/{claim['id']}/delete-item",
+            data={
+                "csrf_token": "collection-csrf-token",
+                "claim_status": "Collected",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertIsNone(application.items.search("ITEM001"))
+        self.assertFalse(proof_file.exists())
+        with application.database() as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM claims WHERE id=?",
+                    (claim["id"],),
+                ).fetchone()[0],
+                0,
+            )
+
+    def test_admin_can_delete_rejected_claim_without_deleting_item(self):
+        self.register("owner", "OwnerPass123")
+        self.login("owner", "OwnerPass123")
+        self.add_item(status="Found")
+        self.client.post("/logout", data={"csrf_token": self.csrf()})
+
+        self.register("claimer", "ClaimerPass123")
+        self.login("claimer", "ClaimerPass123")
+        self.submit_claim("ITEM001", "I can identify the sticker.")
+        with application.database() as connection:
+            claim = connection.execute(
+                "SELECT id,proof_image_path FROM claims WHERE item_id='ITEM001'"
+            ).fetchone()
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin'"
+            ).fetchone()["id"]
+            claimer_id = connection.execute(
+                "SELECT id FROM users WHERE username='claimer'"
+            ).fetchone()["id"]
+        proof_file = application.CLAIM_PROOF_FOLDER / claim["proof_image_path"]
+
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+            session["csrf_token"] = "reject-claim-csrf"
+        response = self.client.post(
+            f"/admin/claim/{claim['id']}/Rejected",
+            data={"csrf_token": "reject-claim-csrf", "claim_status": "Pending"},
+        )
+        self.assertEqual(response.status_code, 302)
+
+        with self.client.session_transaction() as session:
+            session["uid"] = claimer_id
+        response = self.client.post(
+            f"/admin/claim/{claim['id']}/delete-rejected",
+            data={"csrf_token": "reject-claim-csrf"},
+        )
+        self.assertEqual(response.status_code, 403)
+
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+        rejected = self.client.get("/admin?claim_status=Rejected")
+        self.assertIn(b"Delete rejected claim", rejected.data)
+        response = self.client.post(
+            f"/admin/claim/{claim['id']}/delete-rejected",
+            data={
+                "csrf_token": "reject-claim-csrf",
+                "claim_status": "Rejected",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(proof_file.exists())
+        self.assertEqual(application.items.search("ITEM001")["status"], "Found")
+        with application.database() as connection:
+            self.assertIsNone(
+                connection.execute(
+                    "SELECT id FROM claims WHERE id=?",
+                    (claim["id"],),
+                ).fetchone()
+            )
+
+    def test_admin_can_clear_legacy_claim_with_missing_item(self):
+            self.register()
+            self.login()
+            with application.database() as connection:
+                student_id = connection.execute(
+                    "SELECT id FROM users WHERE username='student1'"
+                ).fetchone()["id"]
+                admin_id = connection.execute(
+                    "SELECT id FROM users WHERE role='admin'"
+                ).fetchone()["id"]
+            connection = sqlite3.connect(application.DB)
+            try:
+                connection.execute("PRAGMA foreign_keys=OFF")
+                cursor = connection.execute(
+                    """
+                    INSERT INTO claims
+                        (item_id,user_id,message,status,proof_image_path,pickup_location)
+                    VALUES(?,?,?,?,?,?)
+                    """,
+                    (
+                        "MISSING001",
+                        student_id,
+                        "Legacy claim",
+                        "Approved",
+                        "missing-proof.jpg",
+                        "Campus security desk",
+                    ),
+                )
+                claim_id = cursor.lastrowid
+                connection.commit()
+            finally:
+                connection.close()
+
+            with self.client.session_transaction() as session:
+                session["uid"] = admin_id
+                session["csrf_token"] = "orphan-claim-csrf"
+            queue = self.client.get("/admin?claim_status=Approved")
+            self.assertIn(b"The item report for this claim no longer exists", queue.data)
+            self.assertIn(b"Remove stale request", queue.data)
+            self.assertIn(b"The saved proof photo is unavailable", queue.data)
+            self.assertNotIn(b"Proof photo submitted by", queue.data)
+            self.assertNotIn(b"Mark as collected", queue.data)
+
+            response = self.client.post(
+                f"/admin/claim/{claim_id}/collected",
+                data={
+                    "csrf_token": "orphan-claim-csrf",
+                    "claim_status": "Approved",
+                },
+                follow_redirects=True,
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertIn(b"item report no longer exists", response.data)
+
+            response = self.client.post(
+                f"/admin/claim/{claim_id}/clear-orphaned",
+                data={
+                    "csrf_token": "orphan-claim-csrf",
+                    "claim_status": "Approved",
+                },
+            )
+            self.assertEqual(response.status_code, 302)
+            with application.database() as connection:
+                self.assertIsNone(
+                    connection.execute(
+                        "SELECT id FROM claims WHERE id=?",
+                        (claim_id,),
+                    ).fetchone()
+                )
+
+    def test_hash_table_resize_and_delete(self):
+        from data_structures import HashTable
+
+        table = HashTable(capacity=2)
+        for index in range(20):
+            record = {"item_id": f"I{index}", "name": str(index)}
+            table.insert(record["item_id"], record)
+        self.assertGreater(table.capacity, 2)
+        self.assertEqual(table.delete("I5")["name"], "5")
+        self.assertIsNone(table.search("I5"))
+
+    def test_item_photo_is_validated_normalized_and_persisted(self):
+        self.register()
+        self.login()
+        photo = BytesIO()
+        Image.new("RGB", (20, 12), color="navy").save(photo, format="PNG")
+        photo.seek(0)
+
+        response = self.add_item(photo=(photo, "item.png"))
+        self.assertEqual(response.status_code, 302)
+        record = application.items.search("ITEM001")
+        self.assertTrue(record["image_path"].startswith("uploads/"))
+        stored_file = application.UPLOAD_FOLDER / Path(record["image_path"]).name
+        self.assertTrue(stored_file.is_file())
+        with Image.open(stored_file) as saved_image:
+            self.assertEqual(saved_image.format, "JPEG")
+
+        with application.database() as connection:
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin'"
+            ).fetchone()["id"]
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+            session["csrf_token"] = "admin-photo-edit-token"
+        response = self.client.post(
+            "/edit/ITEM001",
+            data={
+                "csrf_token": "admin-photo-edit-token",
+                "name": "Blue laptop",
+                "category": "Electronics",
+                "status": "Found",
+                "description": "Blue laptop with campus sticker",
+                "location": "Library",
+                "date_reported": "2026-11-28",
+                "contact": "private@example.edu",
+                "remove_photo": "yes",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertIsNone(application.items.search("ITEM001")["image_path"])
+        self.assertFalse(stored_file.exists())
+
+    def test_invalid_item_photo_is_rejected(self):
+        self.register()
+        self.login()
+        response = self.add_item(photo=(BytesIO(b"not an image"), "fake.png"))
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(application.items.search("ITEM001"))
+
+    def test_admin_dashboard_includes_photo_review_and_filters(self):
+        self.register()
+        self.login()
+        photo = BytesIO()
+        Image.new("RGB", (20, 12), color="navy").save(photo, format="PNG")
+        photo.seek(0)
+        self.add_item(photo=(photo, "item.png"))
+
+        with self.client.session_transaction() as session:
+            with application.database() as connection:
+                session["uid"] = connection.execute(
+                    "SELECT id FROM users WHERE role='admin'"
+                ).fetchone()["id"]
+            session["csrf_token"] = "dashboard-csrf"
+        response = self.client.get("/admin?item_status=Found&q=laptop")
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertIn("Claim review queue", html)
+        self.assertIn("No claim requests yet.", html)
+        self.assertIn("Reports with a photo", html)
+        self.assertIn("Blue laptop", html)
+        self.assertIn("uploads/", html)
+
+    def test_admin_can_mark_item_claimed_and_close_pending_claims(self):
+        self.register("owner", "OwnerPass123")
+        self.login("owner", "OwnerPass123")
+        self.add_item()
+        self.client.post("/logout", data={"csrf_token": self.csrf()})
+
+        self.register("claimer", "ClaimerPass123")
+        self.login("claimer", "ClaimerPass123")
+        self.submit_claim(
+            "ITEM001",
+            "I can identify the sticker on it",
+        )
+        with application.database() as connection:
+            owner_id = connection.execute(
+                "SELECT id FROM users WHERE username='owner'"
+            ).fetchone()["id"]
+            claimer_id = connection.execute(
+                "SELECT id FROM users WHERE username='claimer'"
+            ).fetchone()["id"]
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin'"
+            ).fetchone()["id"]
+
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+            session["csrf_token"] = "admin-action-token"
+
+        response = self.client.post(
+            "/admin/item/ITEM001/claimed",
+            data={"csrf_token": "admin-action-token"},
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(application.items.search("ITEM001")["status"], "Claimed")
+        with application.database() as connection:
+            claim_status = connection.execute(
+                "SELECT status FROM claims WHERE item_id='ITEM001'"
+            ).fetchone()["status"]
+            notifications = connection.execute(
+                "SELECT user_id,message FROM notifications WHERE item_id='ITEM001'"
+            ).fetchall()
+        self.assertEqual(claim_status, "Rejected")
+        self.assertEqual({row["user_id"] for row in notifications}, {owner_id, claimer_id})
+        self.assertTrue(any("marked as claimed" in row["message"] for row in notifications))
+
+
+if __name__ == "__main__":
+    unittest.main()
