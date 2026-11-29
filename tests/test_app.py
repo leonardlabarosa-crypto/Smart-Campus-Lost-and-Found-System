@@ -227,8 +227,8 @@ class ApplicationTests(unittest.TestCase):
         self.login()
         response = self.client.get("/")
         self.assertEqual(response.status_code, 200)
-        self.assertIn(b"Found items you can claim", response.data)
-        self.assertIn(b"No Found reports from another student", response.data)
+        self.assertIn(b"Campus item board", response.data)
+        self.assertNotIn(b"Found items you can claim", response.data)
         self.assertIn(b"Claim a found item", response.data)
 
     def test_student_reports_are_hidden_until_admin_approval_or_rejection(self):
@@ -295,8 +295,12 @@ class ApplicationTests(unittest.TestCase):
         board = self.client.get("/")
         self.assertIn(b"PENDING1", board.data)
         self.assertNotIn(b"PENDING2", board.data)
-        self.assertIn(b"Request to claim", board.data)
-        self.assertEqual(self.client.get("/item/PENDING1").status_code, 200)
+        self.assertIn(b"View details and claim", board.data)
+        self.assertNotIn(b"Request to claim", board.data)
+        detail = self.client.get("/item/PENDING1")
+        self.assertEqual(detail.status_code, 200)
+        self.assertIn(b"Request to claim", detail.data)
+        self.assertIn(b'name="proof_image"', detail.data)
         self.assertEqual(self.client.get("/item/PENDING2").status_code, 404)
 
     def test_existing_reports_require_review_after_schema_migration(self):
@@ -974,10 +978,13 @@ class ApplicationTests(unittest.TestCase):
         self.register("claimer", "ClaimerPass123")
         self.login("claimer", "ClaimerPass123")
         item_board = self.client.get("/")
-        self.assertIn(b"Request to claim", item_board.data)
+        self.assertIn(b"View details and claim", item_board.data)
+        self.assertNotIn(b"Request to claim", item_board.data)
+        item_detail = self.client.get("/item/ITEM001")
+        self.assertIn(b"Request to claim", item_detail.data)
         self.assertIn(
             b'name="proof_image" accept="image/jpeg,image/png,image/webp" required',
-            item_board.data,
+            item_detail.data,
         )
         first_claim = self.submit_claim("ITEM001", "I can identify the first item.")
         second_claim = self.submit_claim("ITEM002", "I can identify the second item.")
@@ -1154,7 +1161,8 @@ class ApplicationTests(unittest.TestCase):
         self.register("secondclaimer", "SecondPass123")
         self.login("secondclaimer", "SecondPass123")
         dashboard = self.client.get("/")
-        self.assertIn(b"Request to claim", dashboard.data)
+        self.assertIn(b"View details and claim", dashboard.data)
+        self.assertIn(b"Request to claim", self.client.get("/item/ITEM001").data)
         self.assertEqual(
             self.submit_claim("ITEM001", "I can identify a different detail.").status_code,
             302,

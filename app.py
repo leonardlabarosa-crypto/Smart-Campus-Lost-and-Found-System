@@ -681,18 +681,11 @@ def index():
         reverse=True,
     )
     dashboard = None
-    claimable_records = []
     if current_user and current_user["role"] != "admin":
         own_records = [
             record
             for record in records
             if record.get("owner_id") == current_user["id"]
-        ]
-        claimable_records = [
-            record
-            for record in records
-            if record["status"] == "Found"
-            and record.get("owner_id") != current_user["id"]
         ]
         with database() as c:
             claim_count = c.execute(
@@ -709,7 +702,6 @@ def index():
         "home.html",
         records=decorate_contacts(records),
         dashboard=dashboard,
-        claimable_records=claimable_records,
         current_user=current_user,
     )
 

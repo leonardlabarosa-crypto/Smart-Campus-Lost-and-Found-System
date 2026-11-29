@@ -22,16 +22,8 @@
       <p class="claim-warning">If you have physically found this item, use the action below to notify its reporter.</p>
     {% endif %}
     {% if r.can_view_contact %}<p><strong>Contact:</strong> {{ r.contact }}</p>{% endif %}
-    {% if show_claim_forms|default(true) and r.status=='Found' and logged_user and logged_user.role=='student' and r.get('owner_id')!=logged_user.id %}
-      <form method="post" action="/claim/{{ r.item_id }}" enctype="multipart/form-data">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <label for="claim-{{ r.item_id }}">Claim this item</label>
-        <textarea id="claim-{{ r.item_id }}" name="message" maxlength="1000" placeholder="Share details that help verify it belongs to you" required></textarea>
-        <label for="proof-{{ r.item_id }}">Proof photo <span class="item-meta">(required)</span></label>
-        <input class="photo-picker" id="proof-{{ r.item_id }}" type="file" name="proof_image" accept="image/jpeg,image/png,image/webp" required>
-        <p class="form-hint">Upload a clear photo showing a distinctive detail of the item. JPEG, PNG, or WebP; up to 5 MB.</p>
-        <button type="submit">Request to claim</button>
-      </form>
+    {% if r.status=='Found' and logged_user and logged_user.role=='student' and r.get('owner_id')!=logged_user.id %}
+      <a class="button" href="{{ url_for('item_detail', iid=r.item_id) }}#claim-form">View details and claim</a>
     {% endif %}
     {% if logged_user %}
       {% if r.status=='Lost' %}

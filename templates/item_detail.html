@@ -21,6 +21,21 @@
     <div class="item-detail-description"><dt>Description</dt><dd>{{ record.description }}</dd></div>
     {% if record.can_view_contact %}<div><dt>Contact</dt><dd>{{ record.contact }}</dd></div>{% endif %}
   </dl>
+  {% if record.status == 'Found' and current_user and current_user.role=='student' and record.owner_id != current_user.id %}
+    <section class="claim-card item-claim-form" id="claim-form">
+      <h2>Claim this item</h2>
+      <p>Share details that help verify it belongs to you, and upload a proof photo for admin review.</p>
+      <form method="post" action="{{ url_for('claim', iid=record.item_id) }}" enctype="multipart/form-data">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label for="claim-message">Claim details</label>
+        <textarea id="claim-message" name="message" maxlength="1000" placeholder="Share details that help verify it belongs to you" required></textarea>
+        <label for="claim-proof">Proof photo <span class="item-meta">(required)</span></label>
+        <input class="photo-picker" id="claim-proof" type="file" name="proof_image" accept="image/jpeg,image/png,image/webp" required>
+        <p class="form-hint">Upload a clear photo showing a distinctive detail of the item. JPEG, PNG, or WebP; up to 5 MB.</p>
+        <button type="submit">Request to claim</button>
+      </form>
+    </section>
+  {% endif %}
   {% if current_user %}
     <div class="card-actions">
       {% if record.status == 'Lost' %}
@@ -28,8 +43,6 @@
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <button type="submit">{% if current_user.role=='student' %}I found this item{% else %}Mark as found{% endif %}</button>
         </form>
-      {% elif record.status == 'Found' and current_user.role=='student' and record.owner_id != current_user.id %}
-        <a class="button" href="{{ url_for('index') }}#claim-items">Claim this item</a>
       {% endif %}
       {% if current_user.role=='admin' %}
         <a class="button btn-secondary" href="{{ url_for('edit', iid=record.item_id) }}">Edit report</a>

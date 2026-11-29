@@ -18,34 +18,18 @@
     <article class="stat-card"><span class="stat-label">My claims</span><strong class="stat-value">{{ dashboard.my_claims }}</strong><div class="stat-note">Claim requests submitted</div></article>
   </section>
 
-  <section class="dash-section claim-opportunities" id="claim-items">
-    <div class="dash-heading">
-      <div><h2>Found items you can claim</h2><p>Tell us why the item is yours and upload a proof photo. An administrator will review your request.</p></div>
-      <span class="status">{{ claimable_records|length }} available</span>
-    </div>
-    {% if claimable_records %}
-      {% with records=claimable_records, show_claim_forms=true, show_search=false %}
-        {% include "item_grid.html" %}
-      {% endwith %}
-    {% else %}
-      <div class="empty">No Found reports from another student are available right now. Lost reports cannot be claimed until a student marks them as Found, and Claimed reports are closed. When a Found report appears, you can send your message and proof photo here.</div>
-    {% endif %}
-  </section>
-
   <div class="dashboard-layout student-layout">
     <section class="dashboard-main" id="directory">
       <div class="dash-heading">
         <div><h2>Campus item board</h2><p>Browse recent lost and found reports.</p></div>
         <span class="item-meta">{{ records|length }} listed</span>
       </div>
-      {% with show_claim_forms=false %}
-        {% include "item_grid.html" %}
-      {% endwith %}
+      {% include "item_grid.html" %}
     </section>
     <aside class="dashboard-side">
       <div class="dashboard-kicker">Shortcuts</div>
       <a class="quick-link" href="/add"><span class="quick-icon">＋</span><span><strong>Report an item</strong><small>Lost something or found one?</small></span></a>
-      <a class="quick-link" href="#claim-items"><span class="quick-icon">✓</span><span><strong>Claim a found item</strong><small>Send details and photo proof</small></span></a>
+      <a class="quick-link" href="#directory"><span class="quick-icon">✓</span><span><strong>Claim a found item</strong><small>Open a Found report to submit proof</small></span></a>
       <a class="quick-link" href="/notifications"><span class="quick-icon">◎</span><span><strong>Notifications</strong><small>{{ unread_count }} unread update{{ '' if unread_count == 1 else 's' }}</small></span></a>
       <a class="quick-link" href="#directory"><span class="quick-icon">⌕</span><span><strong>Browse reports</strong><small>Search the campus item board</small></span></a>
       <div class="dash-section" style="padding:15px;margin-top:18px;background:#f7fbff">
