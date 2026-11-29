@@ -11,17 +11,55 @@
   </section>
 
   <nav class="dashboard-anchor-nav" aria-label="Dashboard sections">
+    <a href="#report-review">Report review · {{ stats.pending_reports }} pending</a>
     <a href="#claims">Claim queue{% if stats.pending_claims %} · {{ stats.pending_claims }} pending{% endif %}</a>
     <a href="#reports">Item reports</a>
     <a href="#accounts">Accounts</a>
   </nav>
 
   <section class="dashboard-stats admin-stat-grid" aria-label="Campus overview">
-    <article class="stat-card"><span class="stat-label">Needs review</span><strong class="stat-value">{{ stats.pending_claims }}</strong><div class="stat-note">Pending claim requests</div></article>
+    <article class="stat-card"><span class="stat-label">Needs review</span><strong class="stat-value">{{ stats.pending_claims + stats.pending_reports }}</strong><div class="stat-note">{{ stats.pending_reports }} reports · {{ stats.pending_claims }} claims</div></article>
     <article class="stat-card"><span class="stat-label">Total reports</span><strong class="stat-value">{{ stats.total_items }}</strong><div class="stat-note">Across all item statuses</div></article>
     <article class="stat-card"><span class="stat-label">Lost</span><strong class="stat-value">{{ stats.lost_items }}</strong><div class="stat-note">Items still being searched for</div></article>
     <article class="stat-card"><span class="stat-label">Found</span><strong class="stat-value">{{ stats.found_items }}</strong><div class="stat-note">Available for claims</div></article>
     <article class="stat-card"><span class="stat-label">Students</span><strong class="stat-value">{{ stats.total_students }}</strong><div class="stat-note">Registered student accounts</div></article>
+  </section>
+
+  <section class="dash-section" id="report-review">
+    <div class="dash-heading">
+      <div><h2>Report review queue</h2><p>Review student reports before publishing them to the campus board.</p></div>
+      <span class="status">{{ pending_reports|length }} pending</span>
+    </div>
+    <div class="claim-list">
+    {% for r in pending_reports %}
+      <article class="claim-card">
+        <div class="claim-head">
+          <div><div class="claim-title">{{ r['name'] }} <span class="item-meta">· {{ r['item_id'] }}</span></div><div class="claim-sub">Reported by {{ r['owner_name'] }} · {{ r['date_reported'] }}</div></div>
+          <span class="claim-status">Pending review</span>
+        </div>
+        {% if r['image_path'] %}
+          <a href="{{ url_for('item_detail', iid=r['item_id']) }}"><img class="claim-item-photo" src="{{ url_for('static', filename=r['image_path']) }}" alt="Photo of {{ r['name'] }}" loading="lazy"></a>
+        {% else %}
+          <p class="item-meta">No photo was attached to this report.</p>
+        {% endif %}
+        <p class="claim-message">{{ r['description'] }}</p>
+        <div class="claim-sub">{{ r['status'] }} · {{ r['category'] }} · {{ r['location'] }}</div>
+        <div class="claim-actions">
+          <a class="button btn-secondary" href="{{ url_for('item_detail', iid=r['item_id']) }}">View details</a>
+          <form method="post" action="{{ url_for('review_report', iid=r['item_id'], decision='approve') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit">Approve and publish</button>
+          </form>
+          <form method="post" action="{{ url_for('review_report', iid=r['item_id'], decision='reject') }}" onsubmit="return confirm('Reject this report? It will remain hidden from students.')">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button class="btn-danger" type="submit">Reject</button>
+          </form>
+        </div>
+      </article>
+    {% else %}
+      <div class="empty">No student reports are waiting for review.</div>
+    {% endfor %}
+    </div>
   </section>
 
   <section class="dash-section" id="claims">
@@ -146,20 +184,21 @@
         </form>
         <div class="table-scroll">
           <table class="admin-table">
-            <thead><tr><th>Report</th><th>Location</th><th>Reported by</th><th>Date</th><th>Status / action</th></tr></thead>
+            <thead><tr><th>Report</th><th>Location</th><th>Reported by</th><th>Date</th><th>Review status</th><th>Status / action</th></tr></thead>
             <tbody>
             {% for r in records %}
               <tr>
                 <td><div class="report-item-cell">{% if r['image_path'] %}<a href="{{ url_for('static', filename=r['image_path']) }}"><img class="photo-thumb" src="{{ url_for('static', filename=r['image_path']) }}" alt="Photo of {{ r['name'] }}" loading="lazy"></a>{% else %}<span class="photo-empty">No photo</span>{% endif %}<span><strong>{{ r['name'] }}</strong><span class="reporter-label">{{ r['item_id'] }} · {{ r['category'] }}</span></span></div></td>
                 <td>{{ r['location'] }}</td><td>{{ r['owner_name'] }}</td><td>{{ r['date_reported'] }}</td>
+                <td><span class="claim-status {{ r['moderation_status']|lower }}">{{ r['moderation_status'] }}</span></td>
                 <td><span class="status {{ r['status']|lower }}">{{ r['status'] }}</span>
-                  {% if r['status'] == 'Lost' %}
+                  {% if r['moderation_status'] == 'Approved' and r['status'] == 'Lost' %}
                     <form method="post" action="{{ url_for('mark_found', iid=r['item_id']) }}" style="margin:8px 0 0">
                       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                       <button class="btn-secondary" type="submit">Mark as found</button>
                     </form>
                   {% endif %}
-                  {% if r['status'] != 'Claimed' %}
+                  {% if r['moderation_status'] == 'Approved' and r['status'] != 'Claimed' %}
                     <form method="post" action="{{ url_for('mark_claimed', iid=r['item_id']) }}" style="margin:8px 0 0">
                       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                       <button class="btn-secondary" type="submit">Mark as claimed</button>
@@ -172,7 +211,7 @@
                 </td>
               </tr>
             {% else %}
-              <tr><td colspan="5" class="item-meta">No item reports match these filters.</td></tr>
+              <tr><td colspan="6" class="item-meta">No item reports match these filters.</td></tr>
             {% endfor %}
             </tbody>
           </table>

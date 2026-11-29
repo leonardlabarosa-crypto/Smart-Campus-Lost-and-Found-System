@@ -55,7 +55,13 @@ class ApplicationTests(unittest.TestCase):
             },
         )
 
-    def add_item(self, item_id="ITEM001", status="Found", photo=None):
+    def add_item(
+        self,
+        item_id="ITEM001",
+        status="Found",
+        photo=None,
+        approved=True,
+    ):
         data = {
             "csrf_token": self.csrf(),
             "item_id": item_id,
@@ -69,11 +75,23 @@ class ApplicationTests(unittest.TestCase):
         }
         if photo:
             data["photo"] = photo
-        return self.client.post(
+        response = self.client.post(
             "/add",
             data=data,
             content_type="multipart/form-data" if photo else None,
         )
+        if approved and response.status_code == 302:
+            normalized_id = item_id.strip().upper()
+            with application.database() as connection:
+                connection.execute(
+                    "UPDATE items SET moderation_status='Approved' WHERE item_id=?",
+                    (normalized_id,),
+                )
+            record = application.items.search(normalized_id)
+            if record:
+                record["moderation_status"] = "Approved"
+                application.items.update(normalized_id, record)
+        return response
 
     def submit_claim(self, item_id, message):
         proof = BytesIO()
@@ -205,6 +223,124 @@ class ApplicationTests(unittest.TestCase):
         self.assertIn(b"Found items you can claim", response.data)
         self.assertIn(b"No Found reports from another student", response.data)
         self.assertIn(b"Claim a found item", response.data)
+
+    def test_student_reports_are_hidden_until_admin_approval_or_rejection(self):
+        self.register("owner", "OwnerPass123")
+        self.login("owner", "OwnerPass123")
+        self.add_item(item_id="PENDING1", approved=False)
+        self.add_item(item_id="PENDING2", approved=False)
+        self.client.post("/logout", data={"csrf_token": self.csrf()})
+
+        self.register("claimer", "ClaimerPass123")
+        self.login("claimer", "ClaimerPass123")
+
+        board = self.client.get("/")
+        self.assertNotIn(b"Blue laptop", board.data)
+        self.assertNotIn(b"PENDING1", self.client.get("/search?q=PENDING1").data)
+        self.assertEqual(self.client.get("/item/PENDING1").status_code, 404)
+        self.submit_claim("PENDING1", "I can identify the sticker.")
+        with application.database() as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM claims WHERE item_id='PENDING1'"
+                ).fetchone()[0],
+                0,
+            )
+
+        with application.database() as connection:
+            claimer_id = connection.execute(
+                "SELECT id FROM users WHERE username='claimer'"
+            ).fetchone()["id"]
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin'"
+            ).fetchone()["id"]
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+            session["csrf_token"] = "moderation-csrf-token"
+
+        admin_dashboard = self.client.get("/admin")
+        self.assertIn(b"Report review queue", admin_dashboard.data)
+        self.assertIn(b"PENDING1", admin_dashboard.data)
+        self.assertIn(b"PENDING2", admin_dashboard.data)
+        self.assertIn(b"Approve and publish", admin_dashboard.data)
+
+        approved = self.client.post(
+            "/admin/report/PENDING1/approve",
+            data={"csrf_token": "moderation-csrf-token"},
+        )
+        rejected = self.client.post(
+            "/admin/report/PENDING2/reject",
+            data={"csrf_token": "moderation-csrf-token"},
+        )
+        self.assertEqual(approved.status_code, 302)
+        self.assertEqual(rejected.status_code, 302)
+        self.assertEqual(
+            application.items.search("PENDING1")["moderation_status"],
+            "Approved",
+        )
+        self.assertEqual(
+            application.items.search("PENDING2")["moderation_status"],
+            "Rejected",
+        )
+
+        with self.client.session_transaction() as session:
+            session["uid"] = claimer_id
+        board = self.client.get("/")
+        self.assertIn(b"PENDING1", board.data)
+        self.assertNotIn(b"PENDING2", board.data)
+        self.assertIn(b"Request to claim", board.data)
+        self.assertEqual(self.client.get("/item/PENDING1").status_code, 200)
+        self.assertEqual(self.client.get("/item/PENDING2").status_code, 404)
+
+    def test_existing_reports_require_review_after_schema_migration(self):
+        legacy_db = Path(self.tempdir.name) / "legacy-items.db"
+        connection = sqlite3.connect(legacy_db)
+        try:
+            connection.executescript(
+                """
+                CREATE TABLE users(
+                    id INTEGER PRIMARY KEY,
+                    username TEXT UNIQUE NOT NULL,
+                    password TEXT NOT NULL,
+                    role TEXT NOT NULL
+                );
+                INSERT INTO users(id,username,password,role)
+                VALUES(1,'legacy-owner','hash','student');
+                CREATE TABLE items(
+                    item_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    location TEXT NOT NULL,
+                    date_reported TEXT NOT NULL,
+                    contact TEXT NOT NULL,
+                    owner_id INTEGER NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO items
+                (item_id,name,category,status,description,location,date_reported,
+                 contact,owner_id,created_at)
+                VALUES('OLD001','Old bag','Personal','Lost','Blue bag','Library',
+                       '2026-11-28','owner@example.edu',1,'2026-11-28T10:00:00');
+                """
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        original_db = application.DB
+        application.DB = legacy_db
+        try:
+            application.init()
+            application.load()
+            self.assertEqual(
+                application.items.search("OLD001")["moderation_status"],
+                "Pending",
+            )
+        finally:
+            application.DB = original_db
+            application.load()
 
     def test_student_sees_why_another_students_lost_report_is_not_claimable(self):
         self.register("owner", "OwnerPass123")

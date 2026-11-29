@@ -100,6 +100,8 @@ def init():
                 owner_id INTEGER NOT NULL,
                 created_at TEXT NOT NULL,
                 image_path TEXT,
+                moderation_status TEXT NOT NULL DEFAULT 'Pending'
+                    CHECK(moderation_status IN ('Pending','Approved','Rejected')),
                 FOREIGN KEY(owner_id) REFERENCES users(id) ON DELETE CASCADE
             );
             CREATE TABLE IF NOT EXISTS notifications(
@@ -157,6 +159,14 @@ def init():
         }
         if "image_path" not in item_columns:
             c.execute("ALTER TABLE items ADD COLUMN image_path TEXT")
+        if "moderation_status" not in item_columns:
+            c.execute(
+                """
+                ALTER TABLE items ADD COLUMN moderation_status TEXT NOT NULL
+                    DEFAULT 'Pending'
+                    CHECK(moderation_status IN ('Pending','Approved','Rejected'))
+                """
+            )
         claim_columns = {
             row["name"] for row in c.execute("PRAGMA table_info(claims)").fetchall()
         }
@@ -348,9 +358,12 @@ def score(a, b):
 
 
 def match(report):
+    if report.get("moderation_status") != "Approved":
+        return
     for existing in items.values():
         if (
-            existing["item_id"] != report["item_id"]
+            existing.get("moderation_status") == "Approved"
+            and existing["item_id"] != report["item_id"]
             and {existing["status"], report["status"]} == {"Lost", "Found"}
             and score(existing, report) >= 4
         ):
@@ -379,6 +392,14 @@ def valid_item_id(value):
         return False
 
     return True
+
+
+def published_items():
+    return [
+        record
+        for record in items.values()
+        if record.get("moderation_status") == "Approved"
+    ]
 
 
 def item_id_exists(item_id):
@@ -645,7 +666,7 @@ def ctx():
 def index():
     current_user = user()
     records = sorted(
-        items.values(),
+        published_items(),
         key=lambda record: record.get("created_at", ""),
         reverse=True,
     )
@@ -686,9 +707,12 @@ def index():
 @app.route("/item/<iid>")
 def item_detail(iid):
     record = items.search(iid)
-    if not record:
-        abort(404)
     current_user = user()
+    if not record or (
+        record.get("moderation_status") != "Approved"
+        and (not current_user or current_user["role"] != "admin")
+    ):
+        abort(404)
     decorated_record = dict(record)
     decorated_record["can_view_contact"] = can_view_contact(record, current_user)
     return render_template(
@@ -999,7 +1023,7 @@ def search():
     query = request.args.get("q", "").lower().strip()
     records = [
         record
-        for record in items.values()
+        for record in published_items()
         if not query
         or query
         in " ".join(
@@ -1053,9 +1077,13 @@ def add():
             except ValueError as error:
                 flash(str(error), "error")
                 return render_template("add.html")
+            moderation_status = (
+                "Approved" if current_user["role"] == "admin" else "Pending"
+            )
             record.update(
                 owner_id=current_user["id"],
                 created_at=datetime.now().isoformat(),
+                moderation_status=moderation_status,
             )
             try:
                 with database() as c:
@@ -1063,8 +1091,9 @@ def add():
                         """
                         INSERT INTO items
                         (item_id,name,category,status,description,location,
-                         date_reported,contact,owner_id,created_at,image_path)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                         date_reported,contact,owner_id,created_at,image_path,
+                         moderation_status)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                         """,
                         (
                             record["item_id"],
@@ -1078,6 +1107,7 @@ def add():
                             record["owner_id"],
                             record["created_at"],
                             record["image_path"],
+                            record["moderation_status"],
                         ),
                     )
             except sqlite3.IntegrityError:
@@ -1090,8 +1120,14 @@ def add():
                 remove_item_image(record["image_path"])
                 raise
             items.insert(record["item_id"], record)
-            match(record)
-            flash("Report saved; possible matches checked.", "success")
+            if moderation_status == "Approved":
+                match(record)
+                flash("Report saved; possible matches checked.", "success")
+            else:
+                flash(
+                    "Report submitted for admin review. It will appear after approval.",
+                    "success",
+                )
             return redirect(url_for("index"))
     return render_template("add.html")
 
@@ -1310,6 +1346,7 @@ def claim(iid):
         return redirect(url_for("login"))
     if (
         not record
+        or record.get("moderation_status") != "Approved"
         or record["status"] != "Found"
         or current_user["role"] != "student"
         or record.get("owner_id") == current_user["id"]
@@ -1467,6 +1504,11 @@ def admin():
     all_records.sort(key=lambda record: record.get("created_at", ""), reverse=True)
     for record in all_records:
         record["owner_name"] = owner_names.get(record["item_id"], "Unknown")
+    pending_reports = [
+        record
+        for record in all_records
+        if record.get("moderation_status") == "Pending"
+    ]
     filtered_records = [
         record
         for record in all_records
@@ -1482,6 +1524,7 @@ def admin():
     ]
     stats = {
         "pending_claims": pending_claims,
+        "pending_reports": len(pending_reports),
         "total_items": len(all_records),
         "lost_items": sum(record["status"] == "Lost" for record in all_records),
         "found_items": sum(record["status"] == "Found" for record in all_records),
@@ -1493,6 +1536,7 @@ def admin():
     return render_template(
         "admin.html",
         records=filtered_records,
+        pending_reports=pending_reports,
         claims=claims,
         users=users,
         stats=stats,
@@ -1504,6 +1548,57 @@ def admin():
     )
 
 
+@app.route("/admin/report/<iid>/<decision>", methods=["POST"])
+def review_report(iid, decision):
+    current_user = user()
+    if not current_user or current_user["role"] != "admin":
+        abort(403)
+
+    decisions = {"approve": "Approved", "reject": "Rejected"}
+    if decision not in decisions:
+        abort(404)
+    record = items.search(iid)
+    if not record:
+        abort(404)
+    if record.get("moderation_status") != "Pending":
+        flash("This report has already been reviewed.", "error")
+        return redirect(url_for("admin") + "#report-review")
+
+    moderation_status = decisions[decision]
+    with database() as c:
+        cursor = c.execute(
+            """
+            UPDATE items SET moderation_status=?
+            WHERE item_id=? AND moderation_status='Pending'
+            """,
+            (moderation_status, iid),
+        )
+    if cursor.rowcount != 1:
+        load()
+        flash("This report has already been reviewed.", "error")
+        return redirect(url_for("admin") + "#report-review")
+
+    updated_record = dict(record)
+    updated_record["moderation_status"] = moderation_status
+    items.update(iid, updated_record)
+    if moderation_status == "Approved":
+        match(updated_record)
+        notify(
+            updated_record.get("owner_id"),
+            f"Your report {iid} was approved and is now visible.",
+            iid,
+        )
+        flash("Report approved and published.", "success")
+    else:
+        notify(
+            updated_record.get("owner_id"),
+            f"Your report {iid} was rejected and will not be published.",
+            iid,
+        )
+        flash("Report rejected and kept hidden.", "success")
+    return redirect(url_for("admin") + "#report-review")
+
+
 @app.route("/admin/item/<iid>/claimed", methods=["POST"])
 def mark_claimed(iid):
     current_user = user()
@@ -1512,11 +1607,15 @@ def mark_claimed(iid):
 
     with database() as c:
         item = c.execute(
-            "SELECT owner_id,status FROM items WHERE item_id=?", (iid,)
+            "SELECT owner_id,status,moderation_status FROM items WHERE item_id=?",
+            (iid,),
         ).fetchone()
         if not item:
             flash("Item report not found.", "error")
             return redirect(url_for("admin") + "#reports")
+        if item["moderation_status"] != "Approved":
+            flash("Approve this report before changing its item status.", "error")
+            return redirect(url_for("admin") + "#report-review")
         if item["status"] == "Claimed":
             flash("This item is already marked as claimed.", "success")
             return redirect(url_for("admin") + "#reports")
@@ -1574,6 +1673,8 @@ def mark_found(iid):
 
     record = items.search(iid)
     if not record:
+        abort(404)
+    if record.get("moderation_status") != "Approved":
         abort(404)
     if record["status"] == "Found":
         flash("This item is already marked as found.", "success")
@@ -1659,7 +1760,8 @@ def review(cid, decision):
         claim = c.execute(
             """
             SELECT claims.*, items.status AS item_status,
-                   items.owner_id AS item_owner_id
+                   items.owner_id AS item_owner_id,
+                   items.moderation_status AS item_moderation_status
             FROM claims
             JOIN items ON items.item_id=claims.item_id
             WHERE claims.id=?
@@ -1671,6 +1773,12 @@ def review(cid, decision):
             return claim_queue_redirect(claim_filter)
         if claim["status"] != "Pending":
             flash("This claim has already been reviewed.", "error")
+            return claim_queue_redirect(claim_filter)
+        if (
+            decision == "Approved"
+            and claim["item_moderation_status"] != "Approved"
+        ):
+            flash("Approve the item report before approving its claim.", "error")
             return claim_queue_redirect(claim_filter)
         if decision == "Approved" and claim["item_status"] != "Found":
             flash("This item is no longer available for claims.", "error")
