@@ -7,9 +7,15 @@
 <div class="item-grid">
 {% for r in records %}
   <article class="item-card">
-    {% if r.image_path %}<img class="item-photo" src="{{ url_for('static', filename=r.image_path) }}" alt="Photo of {{ r.name }}" loading="lazy">{% endif %}
+    <a class="item-photo-link" href="{{ url_for('item_detail', iid=r.item_id) }}">
+      {% if r.image_path %}
+        <img class="item-photo" src="{{ url_for('static', filename=r.image_path) }}" alt="Photo of {{ r.name }}" loading="lazy">
+      {% else %}
+        <span class="item-photo-placeholder">No photo available</span>
+      {% endif %}
+    </a>
     <div class="card-actions" style="margin:0 0 12px"><span class="status {{ r.status|lower }}">{{ r.status }}</span><span class="item-meta">{{ r.item_id }}</span></div>
-    <h3>{{ r.name }}</h3>
+    <h3><a href="{{ url_for('item_detail', iid=r.item_id) }}">{{ r.name }}</a></h3>
     <p class="item-meta">{{ r.category }} · {{ r.location }}</p>
     <p>{{ r.description }}</p>
     {% if logged_user and logged_user.role=='student' and r.status=='Lost' and r.get('owner_id')!=logged_user.id %}

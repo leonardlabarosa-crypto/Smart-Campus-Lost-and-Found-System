@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block body %}
+<section class="page-panel item-detail">
+  <a class="item-detail-back" href="{{ url_for('index') }}">← Back to reports</a>
+  <div class="item-detail-heading">
+    <div>
+      <div class="dashboard-kicker">Item report · {{ record.item_id }}</div>
+      <h1>{{ record.name }}</h1>
+    </div>
+    <span class="status {{ record.status|lower }}">{{ record.status }}</span>
+  </div>
+  {% if record.image_path %}
+    <img class="item-detail-photo" src="{{ url_for('static', filename=record.image_path) }}" alt="Photo of {{ record.name }}">
+  {% else %}
+    <div class="item-detail-placeholder">No photo was added to this report.</div>
+  {% endif %}
+  <dl class="item-detail-fields">
+    <div><dt>Category</dt><dd>{{ record.category }}</dd></div>
+    <div><dt>Location</dt><dd>{{ record.location }}</dd></div>
+    <div><dt>Date reported</dt><dd>{{ record.date_reported }}</dd></div>
+    <div class="item-detail-description"><dt>Description</dt><dd>{{ record.description }}</dd></div>
+    {% if record.can_view_contact %}<div><dt>Contact</dt><dd>{{ record.contact }}</dd></div>{% endif %}
+  </dl>
+  {% if current_user %}
+    <div class="card-actions">
+      {% if record.status == 'Lost' %}
+        <form method="post" action="{{ url_for('mark_found', iid=record.item_id) }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit">{% if current_user.role=='student' %}I found this item{% else %}Mark as found{% endif %}</button>
+        </form>
+      {% elif record.status == 'Found' and current_user.role=='student' and record.owner_id != current_user.id %}
+        <a class="button" href="{{ url_for('index') }}#claim-items">Claim this item</a>
+      {% endif %}
+      {% if current_user.role=='admin' %}
+        <a class="button btn-secondary" href="{{ url_for('edit', iid=record.item_id) }}">Edit report</a>
+      {% endif %}
+    </div>
+  {% endif %}
+</section>
+{% endblock %}

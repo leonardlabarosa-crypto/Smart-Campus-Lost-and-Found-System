@@ -219,6 +219,28 @@ class ApplicationTests(unittest.TestCase):
         self.assertIn(b"If you have physically found this item", response.data)
         self.assertNotIn(b"Request to claim", response.data)
 
+    def test_student_can_open_report_without_photo_and_mark_it_found(self):
+        self.register("owner", "OwnerPass123")
+        self.login("owner", "OwnerPass123")
+        self.add_item(item_id="NO-PHOTO", status="Lost")
+
+        board = self.client.get("/")
+        self.assertIn(b"/item/NO-PHOTO", board.data)
+        self.assertIn(b"No photo available", board.data)
+
+        detail = self.client.get("/item/NO-PHOTO")
+        self.assertEqual(detail.status_code, 200)
+        self.assertIn(b"No photo was added to this report.", detail.data)
+        self.assertIn(b'action="/item/NO-PHOTO/found"', detail.data)
+        self.assertNotIn(b"<img", detail.data)
+
+        response = self.client.post(
+            "/item/NO-PHOTO/found",
+            data={"csrf_token": self.csrf()},
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(application.items.search("NO-PHOTO")["status"], "Found")
+
     def test_password_visibility_controls_and_auth_design_assets(self):
         response = self.client.get("/login")
         html = response.get_data(as_text=True)
@@ -1196,6 +1218,10 @@ class ApplicationTests(unittest.TestCase):
         self.assertTrue(record["image_path"].startswith("uploads/"))
         stored_file = application.UPLOAD_FOLDER / Path(record["image_path"]).name
         self.assertTrue(stored_file.is_file())
+        detail = self.client.get("/item/ITEM001")
+        self.assertEqual(detail.status_code, 200)
+        self.assertIn(record["image_path"].encode(), detail.data)
+        self.assertNotIn(b"No photo was added to this report.", detail.data)
         with Image.open(stored_file) as saved_image:
             self.assertEqual(saved_image.format, "JPEG")
 

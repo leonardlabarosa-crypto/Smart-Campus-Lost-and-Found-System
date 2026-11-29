@@ -660,6 +660,21 @@ def index():
     )
 
 
+@app.route("/item/<iid>")
+def item_detail(iid):
+    record = items.search(iid)
+    if not record:
+        abort(404)
+    current_user = user()
+    decorated_record = dict(record)
+    decorated_record["can_view_contact"] = can_view_contact(record, current_user)
+    return render_template(
+        "item_detail.html",
+        record=decorated_record,
+        current_user=current_user,
+    )
+
+
 @app.route("/register", methods=["GET", "POST"])
 def register():
     if request.method == "POST":
