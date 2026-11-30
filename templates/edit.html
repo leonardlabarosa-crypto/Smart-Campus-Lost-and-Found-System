@@ -10,7 +10,7 @@
       <div><label for="category">Category</label><input id="category" name="category" required maxlength="100" value="{{ r.category }}"></div>
       <div><label for="status">Report type</label><select id="status" name="status">{% for s in ["Lost","Found","Claimed"] %}<option {% if r.status==s %}selected{% endif %}>{{ s }}</option>{% endfor %}</select></div>
       <div><label for="location">Location</label><input id="location" name="location" required maxlength="200" value="{{ r.location }}"></div>
-      <div><label for="date_reported">Date reported</label><input id="date_reported" type="date" name="date_reported" required value="{{ r.date_reported }}"></div>
+      <div><label for="date_reported" id="date_reported_label">{{ 'Date found' if r.status == 'Found' else 'Date lost' }}</label><input id="date_reported" type="date" name="date_reported" required value="{{ r.date_reported }}"></div>
       <div><label for="contact">Contact details</label><input id="contact" name="contact" required maxlength="200" value="{{ r.contact }}"></div>
       <div class="form-wide"><label for="description">Description</label><textarea id="description" name="description" required maxlength="2000">{{ r.description }}</textarea></div>
       {% if r.image_path %}
@@ -29,4 +29,21 @@
     <div class="card-actions"><button type="submit">Save changes</button><a class="button btn-secondary" href="/">Cancel</a></div>
   </form>
 </section>
+<script>
+  (() => {
+    const statusSelect = document.getElementById("status");
+    const dateLabel = document.getElementById("date_reported_label");
+    if (!statusSelect || !dateLabel) return;
+
+    const updateDateLabel = () => {
+      dateLabel.textContent = statusSelect.value === "Found"
+        ? "Date found"
+        : statusSelect.value === "Lost"
+          ? "Date lost"
+          : "Date lost or found";
+    };
+
+    statusSelect.addEventListener("change", updateDateLabel);
+  })();
+</script>
 {% endblock %}

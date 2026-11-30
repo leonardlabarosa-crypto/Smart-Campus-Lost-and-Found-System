@@ -17,7 +17,7 @@
   <dl class="item-detail-fields">
     <div><dt>Category</dt><dd>{{ record.category }}</dd></div>
     <div><dt>Location</dt><dd>{{ record.location }}</dd></div>
-    <div><dt>Date reported</dt><dd>{{ record.date_reported }}</dd></div>
+    <div><dt>{{ 'Date found' if record.status == 'Found' else 'Date lost' if record.status == 'Lost' else 'Date lost or found' }}</dt><dd>{{ record.date_reported }}</dd></div>
     <div class="item-detail-description"><dt>Description</dt><dd>{{ record.description }}</dd></div>
     {% if record.can_view_contact %}<div><dt>Contact</dt><dd>{{ record.contact }}</dd></div>{% endif %}
   </dl>
