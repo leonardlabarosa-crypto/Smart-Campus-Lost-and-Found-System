@@ -1077,7 +1077,7 @@ def add():
         elif record["status"] not in VALID_STATUSES:
             flash("Invalid item status.", "error")
         elif not valid_date(record["date_reported"]):
-            flash("Date reported must use YYYY-MM-DD format.", "error")
+            flash("Date lost or found must use YYYY-MM-DD format.", "error")
         elif len(record["item_id"]) > 30 or len(record["description"]) > 2000:
             flash("Item ID or description is too long.", "error")
         elif item_id_exists(record["item_id"]):
@@ -1174,7 +1174,7 @@ def edit(iid):
         elif candidate["status"] not in VALID_STATUSES:
             flash("Invalid item status.", "error")
         elif not valid_date(candidate["date_reported"]):
-            flash("Date reported must use YYYY-MM-DD format.", "error")
+            flash("Date lost or found must use YYYY-MM-DD format.", "error")
         elif len(candidate["description"]) > 2000:
             flash("Description is too long.", "error")
         else:
