@@ -48,6 +48,9 @@
             <div class="notification-icon" aria-hidden="true">{{ '!' if not n['seen'] else '✓' }}</div>
             <div class="notification-content">
               <p>{{ n['message'] }}</p>
+              {% if logged_user.role == 'admin' and n['message'].startswith('New found-item handoff') %}
+                <a href="{{ url_for('admin') }}#found-handoffs">Review handoff details</a>
+              {% endif %}
               <time>{{ n['created'] }}</time>
             </div>
             <span class="notification-state {{ 'unread' if not n['seen'] else '' }}">{{ 'Unread' if not n['seen'] else 'Read' }}</span>

@@ -12,6 +12,7 @@
 
   <nav class="dashboard-anchor-nav" aria-label="Dashboard sections">
     <a href="#report-review">Report review · {{ stats.pending_reports }} pending</a>
+    <a href="#found-handoffs">Found handoffs · {{ found_handoffs|length }}</a>
     <a href="#claims">Claim queue{% if stats.pending_claims %} · {{ stats.pending_claims }} pending{% endif %}</a>
     <a href="#reports">Item reports</a>
     <a href="#accounts">Accounts</a>
@@ -58,6 +59,39 @@
       </article>
     {% else %}
       <div class="empty">No student reports are waiting for review.</div>
+    {% endfor %}
+    </div>
+  </section>
+
+  <section class="dash-section" id="found-handoffs">
+    <div class="dash-heading">
+      <div><h2>Found-item handoffs</h2><p>Finder contact and pickup details submitted by students.</p></div>
+      <span class="status">{{ found_handoffs|length }} reported</span>
+    </div>
+    <div class="claim-list">
+    {% for handoff in found_handoffs %}
+      <article class="claim-card">
+        <div class="claim-head">
+          <div>
+            <div class="claim-title">{{ handoff['item_name'] }} <span class="item-meta">· {{ handoff['item_id'] }}</span></div>
+            <div class="claim-sub">Found by {{ handoff['finder_name'] }} · {{ handoff['created_at'] }}</div>
+          </div>
+          <span class="claim-status approved">Pickup needed</span>
+        </div>
+        <p class="claim-message"><strong>Contact number:</strong> {{ handoff['contact_number'] }}</p>
+        <div class="claim-sub"><strong>Pickup location:</strong> {{ handoff['pickup_location'] }}</div>
+        <div class="claim-sub">Submitted by account {{ handoff['finder_username'] }}</div>
+        <div class="claim-actions">
+          <a class="button btn-secondary" href="{{ url_for('item_detail', iid=handoff['item_id']) }}">View item</a>
+          <form method="post" action="{{ url_for('delete', iid=handoff['item_id']) }}" onsubmit="return confirm('Has the item been picked up? This permanently deletes the item report and handoff details.')">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="return_to" value="found-handoffs">
+            <button class="btn-danger" type="submit">Delete after pickup</button>
+          </form>
+        </div>
+      </article>
+    {% else %}
+      <div class="empty">No student found-item handoffs have been submitted.</div>
     {% endfor %}
     </div>
   </section>

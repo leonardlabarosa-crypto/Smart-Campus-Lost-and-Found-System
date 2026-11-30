@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block body %}
+<section class="page-panel report-form-wrap">
+  <div class="dashboard-kicker">Found item handoff</div>
+  <h1>Help return {{ record.name }}</h1>
+  <p>Share your contact details and where an administrator can collect the item. This information will only be shown to administrators.</p>
+  <form method="post">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="form-grid">
+      <div>
+        <label for="finder_name">Your name</label>
+        <input id="finder_name" name="finder_name" required maxlength="100" autocomplete="name" value="{{ finder_name|default('') }}">
+      </div>
+      <div>
+        <label for="contact_number">Contact number</label>
+        <input id="contact_number" name="contact_number" type="tel" required maxlength="30" autocomplete="tel" placeholder="e.g. +1 555 123 4567" value="{{ contact_number|default('') }}">
+      </div>
+      <div class="form-wide">
+        <label for="pickup_location">Where can the administrator pick it up?</label>
+        <textarea id="pickup_location" name="pickup_location" required maxlength="200" placeholder="Building, room, or a convenient campus meeting point">{{ pickup_location|default('') }}</textarea>
+      </div>
+    </div>
+    <div class="card-actions">
+      <button type="submit">Send handoff details</button>
+      <a class="button btn-secondary" href="{{ url_for('item_detail', iid=record.item_id) }}">Cancel</a>
+    </div>
+  </form>
+</section>
+{% endblock %}

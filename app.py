@@ -117,6 +117,16 @@ def init():
                 FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
                 FOREIGN KEY(item_id) REFERENCES items(item_id) ON DELETE SET NULL
             );
+            CREATE TABLE IF NOT EXISTS found_reports(
+                item_id TEXT PRIMARY KEY,
+                finder_id INTEGER NOT NULL,
+                finder_name TEXT NOT NULL,
+                contact_number TEXT NOT NULL,
+                pickup_location TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(item_id) REFERENCES items(item_id) ON DELETE CASCADE,
+                FOREIGN KEY(finder_id) REFERENCES users(id) ON DELETE CASCADE
+            );
             CREATE TABLE IF NOT EXISTS claims(
                 id INTEGER PRIMARY KEY,
                 item_id TEXT NOT NULL,
@@ -1234,7 +1244,12 @@ def delete(iid):
         return redirect(url_for("admin") + "#claims")
     delete_item(iid)
     flash("Deleted.", "success")
-    return redirect(url_for("admin") + "#reports")
+    return_anchor = (
+        "#found-handoffs"
+        if request.form.get("return_to") == "found-handoffs"
+        else "#reports"
+    )
+    return redirect(url_for("admin") + return_anchor)
 
 
 @app.route("/notifications")
@@ -1500,6 +1515,16 @@ def admin():
             FROM users ORDER BY username
             """
         ).fetchall()
+        found_handoffs = c.execute(
+            """
+            SELECT found_reports.*, items.name AS item_name,
+                   users.username AS finder_username
+            FROM found_reports
+            JOIN items ON items.item_id=found_reports.item_id
+            JOIN users ON users.id=found_reports.finder_id
+            ORDER BY found_reports.created_at DESC
+            """
+        ).fetchall()
 
         owner_names = {
             row["item_id"]: row["username"]
@@ -1559,6 +1584,7 @@ def admin():
         claim_status_counts=claim_status_counts,
         item_filter=item_filter,
         item_query=item_query,
+        found_handoffs=found_handoffs,
         current_user=current_user,
     )
 
@@ -1680,7 +1706,7 @@ def mark_claimed(iid):
     return redirect(url_for("admin") + "#reports")
 
 
-@app.route("/item/<iid>/found", methods=["POST"])
+@app.route("/item/<iid>/found", methods=["GET", "POST"])
 def mark_found(iid):
     current_user = user()
     if not current_user:
@@ -1691,6 +1717,109 @@ def mark_found(iid):
         abort(404)
     if record.get("moderation_status") != "Approved":
         abort(404)
+    if current_user["role"] == "student":
+        if record["status"] != "Lost":
+            flash("Only lost items can be reported as found.", "error")
+            return redirect(url_for("index"))
+        if request.method == "GET":
+            return render_template("found_item.html", record=record)
+
+        finder_name = request.form.get("finder_name", "").strip()
+        contact_number = request.form.get("contact_number", "").strip()
+        pickup_location = request.form.get("pickup_location", "").strip()
+        phone_digits = re.sub(r"\D", "", contact_number)
+        if (
+            not finder_name
+            or len(finder_name) > 100
+            or not contact_number
+            or len(contact_number) > 30
+            or not re.fullmatch(r"[0-9+().\-\s]+", contact_number)
+            or not 7 <= len(phone_digits) <= 15
+            or not pickup_location
+            or len(pickup_location) > 200
+        ):
+            flash(
+                "Enter your name, a valid contact number, and a pickup location (up to 200 characters).",
+                "error",
+            )
+            return render_template(
+                "found_item.html",
+                record=record,
+                finder_name=finder_name,
+                contact_number=contact_number,
+                pickup_location=pickup_location,
+            )
+
+        created_at = datetime.now().isoformat(timespec="seconds")
+        with database() as c:
+            current_status = c.execute(
+                "SELECT status FROM items WHERE item_id=?",
+                (iid,),
+            ).fetchone()
+            if not current_status or current_status["status"] != "Lost":
+                flash("This item has already been marked as found.", "error")
+                return redirect(url_for("index"))
+            c.execute("UPDATE items SET status='Found' WHERE item_id=?", (iid,))
+            c.execute(
+                """
+                INSERT INTO found_reports
+                (item_id,finder_id,finder_name,contact_number,pickup_location,created_at)
+                VALUES(?,?,?,?,?,?)
+                """,
+                (
+                    iid,
+                    current_user["id"],
+                    finder_name,
+                    contact_number,
+                    pickup_location,
+                    created_at,
+                ),
+            )
+            admin_ids = [
+                row["id"]
+                for row in c.execute(
+                    "SELECT id FROM users WHERE role='admin'"
+                ).fetchall()
+            ]
+            c.executemany(
+                """
+                INSERT INTO notifications(user_id,message,item_id,created)
+                VALUES(?,?,?,?)
+                """,
+                [
+                    (
+                        admin_id,
+                        f"New found-item handoff for {iid}; review the finder and pickup details.",
+                        iid,
+                        created_at,
+                    )
+                    for admin_id in admin_ids
+                ],
+            )
+            if record.get("owner_id") != current_user["id"]:
+                c.execute(
+                    """
+                    INSERT INTO notifications(user_id,message,item_id,created)
+                    VALUES(?,?,?,?)
+                    """,
+                    (
+                        record["owner_id"],
+                        f"Another student marked item {iid} as found.",
+                        iid,
+                        created_at,
+                    ),
+                )
+
+        updated_record = dict(record)
+        updated_record["status"] = "Found"
+        items.update(iid, updated_record)
+        match(updated_record)
+        flash("Finder and pickup details sent to the administrator.", "success")
+        return redirect(url_for("index"))
+
+    if request.method == "GET":
+        return redirect(url_for("admin") + "#reports")
+
     if record["status"] == "Found":
         flash("This item is already marked as found.", "success")
     elif record["status"] != "Lost":
@@ -1704,12 +1833,6 @@ def mark_found(iid):
             notify(
                 record.get("owner_id"),
                 f"An administrator marked item {iid} as found.",
-                iid,
-            )
-        elif record.get("owner_id") != current_user["id"]:
-            notify(
-                record.get("owner_id"),
-                f"Another student marked item {iid} as found.",
                 iid,
             )
         flash("Item marked as found.", "success")

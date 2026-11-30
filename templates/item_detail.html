@@ -39,10 +39,14 @@
   {% if current_user %}
     <div class="card-actions">
       {% if record.status == 'Lost' %}
-        <form method="post" action="{{ url_for('mark_found', iid=record.item_id) }}">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <button type="submit">{% if current_user.role=='student' %}I found this item{% else %}Mark as found{% endif %}</button>
-        </form>
+        {% if current_user.role=='student' %}
+          <a class="button" href="{{ url_for('mark_found', iid=record.item_id) }}">I found this item</a>
+        {% else %}
+          <form method="post" action="{{ url_for('mark_found', iid=record.item_id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit">Mark as found</button>
+          </form>
+        {% endif %}
       {% endif %}
       {% if current_user.role=='admin' %}
         <a class="button btn-secondary" href="{{ url_for('edit', iid=record.item_id) }}">Edit report</a>

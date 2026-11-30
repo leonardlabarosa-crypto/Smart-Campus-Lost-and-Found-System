@@ -385,15 +385,88 @@ class ApplicationTests(unittest.TestCase):
         detail = self.client.get("/item/NO-PHOTO")
         self.assertEqual(detail.status_code, 200)
         self.assertIn(b"No photo was added to this report.", detail.data)
-        self.assertIn(b'action="/item/NO-PHOTO/found"', detail.data)
+        self.assertIn(b'href="/item/NO-PHOTO/found"', detail.data)
         self.assertNotIn(b"<img", detail.data)
+
+        handoff_form = self.client.get("/item/NO-PHOTO/found")
+        self.assertEqual(handoff_form.status_code, 200)
+        self.assertIn(b'name="finder_name"', handoff_form.data)
+        self.assertIn(b'name="contact_number"', handoff_form.data)
+        self.assertIn(b'name="pickup_location"', handoff_form.data)
+
+        invalid_handoff = self.client.post(
+            "/item/NO-PHOTO/found",
+            data={
+                "csrf_token": self.csrf(),
+                "finder_name": "Finder Student",
+                "contact_number": "not a phone",
+                "pickup_location": "Library front desk",
+            },
+        )
+        self.assertEqual(invalid_handoff.status_code, 200)
+        self.assertEqual(application.items.search("NO-PHOTO")["status"], "Lost")
 
         response = self.client.post(
             "/item/NO-PHOTO/found",
-            data={"csrf_token": self.csrf()},
+            data={
+                "csrf_token": self.csrf(),
+                "finder_name": "Finder Student",
+                "contact_number": "+1 555 123 4567",
+                "pickup_location": "Library front desk",
+            },
         )
         self.assertEqual(response.status_code, 302)
         self.assertEqual(application.items.search("NO-PHOTO")["status"], "Found")
+        with application.database() as connection:
+            handoff = connection.execute(
+                """
+                SELECT finder_name,contact_number,pickup_location
+                FROM found_reports WHERE item_id='NO-PHOTO'
+                """
+            ).fetchone()
+            admin_notification = connection.execute(
+                """
+                SELECT message FROM notifications
+                WHERE user_id=(SELECT id FROM users WHERE role='admin')
+                  AND item_id='NO-PHOTO'
+                """
+            ).fetchone()
+        self.assertEqual(handoff["finder_name"], "Finder Student")
+        self.assertEqual(handoff["contact_number"], "+1 555 123 4567")
+        self.assertEqual(handoff["pickup_location"], "Library front desk")
+        self.assertIn("New found-item handoff", admin_notification["message"])
+
+        self.client.post("/logout", data={"csrf_token": self.csrf()})
+        with application.database() as connection:
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin'"
+            ).fetchone()["id"]
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+        admin_notifications = self.client.get("/notifications")
+        self.assertIn(b"Review handoff details", admin_notifications.data)
+        dashboard = self.client.get("/admin")
+        self.assertIn(b"Found-item handoffs", dashboard.data)
+        self.assertIn(b"Finder Student", dashboard.data)
+        self.assertIn(b"+1 555 123 4567", dashboard.data)
+        self.assertIn(b"Library front desk", dashboard.data)
+        self.assertIn(b"Delete after pickup", dashboard.data)
+
+        deletion = self.client.post(
+            "/delete/NO-PHOTO",
+            data={
+                "csrf_token": self.csrf(),
+                "return_to": "found-handoffs",
+            },
+        )
+        self.assertEqual(deletion.status_code, 302)
+        self.assertTrue(deletion.location.endswith("#found-handoffs"))
+        self.assertIsNone(application.items.search("NO-PHOTO"))
+        with application.database() as connection:
+            remaining_handoff = connection.execute(
+                "SELECT 1 FROM found_reports WHERE item_id='NO-PHOTO'"
+            ).fetchone()
+        self.assertIsNone(remaining_handoff)
 
     def test_password_visibility_controls_and_auth_design_assets(self):
         response = self.client.get("/login")
@@ -917,7 +990,12 @@ class ApplicationTests(unittest.TestCase):
         self.assertIn(b"I found this item", dashboard.data)
         response = self.client.post(
             "/item/ITEM001/found",
-            data={"csrf_token": self.csrf()},
+            data={
+                "csrf_token": self.csrf(),
+                "finder_name": "Finder Student",
+                "contact_number": "555-234-5678",
+                "pickup_location": "Student Center",
+            },
         )
         self.assertEqual(response.status_code, 302)
         self.assertEqual(application.items.search("ITEM001")["status"], "Found")
@@ -939,7 +1017,12 @@ class ApplicationTests(unittest.TestCase):
         self.login("owner", "OwnerPass123")
         response = self.client.post(
             "/item/ITEM002/found",
-            data={"csrf_token": self.csrf()},
+            data={
+                "csrf_token": self.csrf(),
+                "finder_name": "Owner Student",
+                "contact_number": "555-234-5678",
+                "pickup_location": "Registrar office",
+            },
         )
         self.assertEqual(response.status_code, 302)
         self.assertEqual(application.items.search("ITEM002")["status"], "Found")
