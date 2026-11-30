@@ -236,7 +236,7 @@
     <div class="dash-heading"><div><h2>Registered accounts</h2><p>{{ users|length }} account{{ '' if users|length == 1 else 's' }} on the platform.</p></div></div>
     <div class="table-scroll">
       <table class="admin-table">
-        <thead><tr><th>User</th><th>Recovery email</th><th>Account type</th><th>Account help</th></tr></thead>
+        <thead><tr><th>User</th><th>Recovery email</th><th>Account type</th><th>Account help</th><th>Actions</th></tr></thead>
         <tbody>
         {% for account in users %}
           <tr>
@@ -244,9 +244,19 @@
             <td>{{ account['email'] or 'Not added' }}</td>
             <td>{{ 'Administrator' if account['role']=='admin' else account['user_type'] }}</td>
             <td>{% if account['role']=='student' %}<form method="post" action="{{ url_for('admin_reset_student_password', uid=account['id']) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="btn-secondary" type="submit">Issue temporary password</button></form>{% else %}<span class="item-meta">Use email recovery</span>{% endif %}</td>
+            <td>
+              {% if account['id'] == current_user.id %}
+                <span class="item-meta">Signed-in account</span>
+              {% else %}
+                <form method="post" action="{{ url_for('admin_delete_user', uid=account['id']) }}" onsubmit="return confirm('Remove this account and permanently delete its reports and claims? This cannot be undone.')">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <button class="btn-danger" type="submit">Remove account</button>
+                </form>
+              {% endif %}
+            </td>
           </tr>
         {% else %}
-          <tr><td colspan="4" class="item-meta">No accounts found.</td></tr>
+          <tr><td colspan="5" class="item-meta">No accounts found.</td></tr>
         {% endfor %}
         </tbody>
       </table>

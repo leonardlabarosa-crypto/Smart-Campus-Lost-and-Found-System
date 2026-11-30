@@ -1559,6 +1559,7 @@ def admin():
         claim_status_counts=claim_status_counts,
         item_filter=item_filter,
         item_query=item_query,
+        current_user=current_user,
     )
 
 
@@ -1750,6 +1751,64 @@ def admin_reset_student_password(uid):
         "success",
     )
     return redirect(url_for("admin"))
+
+
+@app.route("/admin/user/<int:uid>/delete", methods=["POST"])
+def admin_delete_user(uid):
+    current_user = user()
+    if not current_user or current_user["role"] != "admin":
+        abort(403)
+    if current_user["id"] == uid:
+        flash("You cannot remove your own administrator account.", "error")
+        return redirect(url_for("admin") + "#accounts")
+
+    with database() as c:
+        c.execute("BEGIN IMMEDIATE")
+        account = c.execute(
+            "SELECT id,username,role FROM users WHERE id=?",
+            (uid,),
+        ).fetchone()
+        if not account:
+            abort(404)
+        if account["role"] == "admin":
+            admin_count = c.execute(
+                "SELECT COUNT(*) FROM users WHERE role='admin'"
+            ).fetchone()[0]
+            if admin_count <= 1:
+                flash("The last administrator account cannot be removed.", "error")
+                return redirect(url_for("admin") + "#accounts")
+
+        item_rows = c.execute(
+            "SELECT item_id,image_path FROM items WHERE owner_id=?",
+            (uid,),
+        ).fetchall()
+        item_ids = [row["item_id"] for row in item_rows]
+        item_image_paths = [row["image_path"] for row in item_rows]
+        claim_proof_paths = [
+            row["proof_image_path"]
+            for row in c.execute(
+                """
+                SELECT proof_image_path FROM claims
+                WHERE user_id=? OR item_id IN (
+                    SELECT item_id FROM items WHERE owner_id=?
+                )
+                """,
+                (uid, uid),
+            ).fetchall()
+        ]
+        c.execute("DELETE FROM users WHERE id=?", (uid,))
+
+    for item_id in item_ids:
+        items.delete(item_id)
+    for image_path in item_image_paths:
+        remove_item_image(image_path)
+    for proof_path in claim_proof_paths:
+        remove_claim_proof_image(proof_path)
+    flash(
+        f"Removed account {account['username']} and its associated reports and claims.",
+        "success",
+    )
+    return redirect(url_for("admin") + "#accounts")
 
 
 def claim_queue_redirect(claim_filter="all"):

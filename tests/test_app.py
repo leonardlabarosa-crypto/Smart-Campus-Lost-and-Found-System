@@ -636,7 +636,6 @@ class ApplicationTests(unittest.TestCase):
                 (student_id,),
             ).fetchone()["password_reset_required"]
         self.assertEqual(required, 1)
-
         student_client = application.app.test_client()
         student_client.get("/login")
         with student_client.session_transaction() as session:
@@ -672,6 +671,148 @@ class ApplicationTests(unittest.TestCase):
                 (student_id,),
             ).fetchone()["password_reset_required"]
         self.assertEqual(required, 0)
+
+    def test_admin_can_remove_account_and_cascaded_data(self):
+        self.register("owner", "OwnerPass123")
+        self.login("owner", "OwnerPass123")
+        item_photo = BytesIO()
+        Image.new("RGB", (20, 12), color="navy").save(item_photo, format="PNG")
+        item_photo.seek(0)
+        self.add_item(status="Found", photo=(item_photo, "item.png"))
+        self.client.post("/logout", data={"csrf_token": self.csrf()})
+
+        self.register("claimer", "ClaimerPass123")
+        self.login("claimer", "ClaimerPass123")
+        self.submit_claim("ITEM001", "I can identify the sticker.")
+        with application.database() as connection:
+            owner_id = connection.execute(
+                "SELECT id FROM users WHERE username='owner'"
+            ).fetchone()["id"]
+            claim = connection.execute(
+                "SELECT proof_image_path FROM claims WHERE item_id='ITEM001'"
+            ).fetchone()
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin'"
+            ).fetchone()["id"]
+            item = connection.execute(
+                "SELECT image_path FROM items WHERE item_id='ITEM001'"
+            ).fetchone()
+        item_file = application.UPLOAD_FOLDER / Path(item["image_path"]).name
+        proof_file = application.CLAIM_PROOF_FOLDER / claim["proof_image_path"]
+        self.assertTrue(item_file.is_file())
+        self.assertTrue(proof_file.is_file())
+
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+            session["csrf_token"] = "delete-account-token"
+        dashboard = self.client.get("/admin")
+        self.assertIn(b"Remove account", dashboard.data)
+        response = self.client.post(
+            f"/admin/user/{owner_id}/delete",
+            data={"csrf_token": "delete-account-token"},
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response.location.endswith("#accounts"))
+
+        with application.database() as connection:
+            self.assertIsNone(
+                connection.execute(
+                    "SELECT id FROM users WHERE id=?",
+                    (owner_id,),
+                ).fetchone()
+            )
+            self.assertIsNone(
+                connection.execute(
+                    "SELECT item_id FROM items WHERE item_id='ITEM001'"
+                ).fetchone()
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM claims WHERE item_id='ITEM001'"
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM notifications WHERE user_id=?",
+                    (owner_id,),
+                ).fetchone()[0],
+                0,
+            )
+            self.assertIsNotNone(
+                connection.execute(
+                    "SELECT id FROM users WHERE username='claimer'"
+                ).fetchone()
+            )
+        self.assertIsNone(application.items.search("ITEM001"))
+        self.assertFalse(item_file.exists())
+        self.assertFalse(proof_file.exists())
+
+    def test_admin_cannot_remove_self_and_can_remove_other_admin(self):
+        self.register()
+        with application.database() as connection:
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin'"
+            ).fetchone()["id"]
+            other_admin_id = connection.execute(
+                """
+                INSERT INTO users(username,password,role)
+                VALUES(?,?, 'admin')
+                """,
+                ("other-admin", application.generate_password_hash("OtherPass123")),
+            ).lastrowid
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+            session["csrf_token"] = "admin-delete-token"
+
+        self_response = self.client.post(
+            f"/admin/user/{admin_id}/delete",
+            data={"csrf_token": "admin-delete-token"},
+            follow_redirects=True,
+        )
+        self.assertIn(
+            b"You cannot remove your own administrator account.",
+            self_response.data,
+        )
+        with application.database() as connection:
+            self.assertIsNotNone(
+                connection.execute(
+                    "SELECT id FROM users WHERE id=?",
+                    (admin_id,),
+                ).fetchone()
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM users WHERE role='admin'"
+                ).fetchone()[0],
+                2,
+            )
+
+        other_response = self.client.post(
+            f"/admin/user/{other_admin_id}/delete",
+            data={"csrf_token": "admin-delete-token"},
+        )
+        self.assertEqual(other_response.status_code, 302)
+        with application.database() as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM users WHERE role='admin'"
+                ).fetchone()[0],
+                1,
+            )
+
+    def test_non_admin_cannot_remove_accounts(self):
+        self.register("student", "StudentPass123")
+        self.login("student", "StudentPass123")
+        with application.database() as connection:
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin'"
+            ).fetchone()["id"]
+        response = self.client.post(
+            f"/admin/user/{admin_id}/delete",
+            data={"csrf_token": self.csrf()},
+        )
+        self.assertEqual(response.status_code, 403)
 
     def test_post_requires_csrf_token(self):
         response = self.client.post("/register", data={"username": "student1", "password": "StrongPass123"})
