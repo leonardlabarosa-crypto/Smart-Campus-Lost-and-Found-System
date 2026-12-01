@@ -22,7 +22,22 @@
         <input id="category_other" name="category_other" maxlength="100" {% if selected_category == 'Other' %}required{% endif %} value="{{ custom_category }}">
       </div>
       <div><label for="status">Report type</label><select id="status" name="status"><option>Lost</option><option>Found</option></select></div>
-      <div><label for="item_id">Item ID</label><input id="item_id" name="item_id" required maxlength="30" placeholder="e.g. ITEM-104" aria-describedby="item-id-hint"><p class="form-hint" id="item-id-hint">Required: choose an ID not used by another report. N/A is not allowed.</p></div>
+      <div>
+        <label for="item_id_mode">Item ID option</label>
+        <select id="item_id_mode" name="item_id_mode" required>
+          <option value="manual" {% if id_mode != 'automatic' %}selected{% endif %}>Enter my own ID</option>
+          <option value="automatic" {% if id_mode == 'automatic' %}selected{% endif %}>Generate automatically</option>
+        </select>
+      </div>
+      <div id="manual-item-id-field" {% if id_mode == 'automatic' %}hidden{% endif %}>
+        <label for="item_id">Your item ID</label>
+        <input id="item_id" name="item_id" maxlength="30" placeholder="e.g. ITEM-104" value="{{ item_id_value }}" {% if id_mode != 'automatic' %}required{% endif %} aria-describedby="item-id-hint">
+        <p class="form-hint" id="item-id-hint">Must be unique, up to 30 characters. N/A and spaces are not allowed.</p>
+      </div>
+      <div id="automatic-item-id-hint" {% if id_mode != 'automatic' %}hidden{% endif %}>
+        <label>Automatic ID</label>
+        <p class="form-hint">A unique ID will be created when you submit.</p>
+      </div>
       <div><label for="location">Location</label><input id="location" name="location" required maxlength="200"></div>
       <div><label for="date_reported" id="date_reported_label">Date lost or found</label><input id="date_reported" type="date" name="date_reported" required></div>
       <div class="form-wide"><label for="description">Description</label><textarea id="description" name="description" required maxlength="2000" placeholder="Describe the item and where it was last seen"></textarea></div>
@@ -43,7 +58,11 @@
     const categorySelect = document.getElementById("category");
     const customCategoryField = document.getElementById("custom-category-field");
     const customCategoryInput = document.getElementById("category_other");
-    if (!statusSelect || !dateLabel || !categorySelect || !customCategoryField || !customCategoryInput) return;
+    const idModeSelect = document.getElementById("item_id_mode");
+    const manualIdField = document.getElementById("manual-item-id-field");
+    const itemIdInput = document.getElementById("item_id");
+    const automaticIdHint = document.getElementById("automatic-item-id-hint");
+    if (!statusSelect || !dateLabel || !categorySelect || !customCategoryField || !customCategoryInput || !idModeSelect || !manualIdField || !itemIdInput || !automaticIdHint) return;
 
     const updateDateLabel = () => {
       dateLabel.textContent = statusSelect.value === "Found"
@@ -62,6 +81,17 @@
 
     categorySelect.addEventListener("change", updateCustomCategory);
     updateCustomCategory();
+
+    const updateIdMode = () => {
+      const automatic = idModeSelect.value === "automatic";
+      manualIdField.hidden = automatic;
+      itemIdInput.disabled = automatic;
+      itemIdInput.required = !automatic;
+      automaticIdHint.hidden = !automatic;
+    };
+
+    idModeSelect.addEventListener("change", updateIdMode);
+    updateIdMode();
   })();
 </script>
 {% endblock %}

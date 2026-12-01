@@ -410,21 +410,6 @@ def match(report):
             )
 
 
-def valid_item_id(value):
-    if not isinstance(value, str):
-        return False
-
-    value = value.strip()
-
-    if not value or value.upper() in {"N/A", "NA"}:
-        return False
-
-    if len(value) > 30 or any(char.isspace() for char in value):
-        return False
-
-    return True
-
-
 def published_items():
     return [
         record
@@ -439,6 +424,25 @@ def item_id_exists(item_id):
             "SELECT 1 FROM items WHERE item_id=?",
             (item_id,),
         ).fetchone() is not None
+
+
+def valid_item_id(value):
+    if not isinstance(value, str):
+        return False
+    value = value.strip()
+    return bool(
+        value
+        and value.upper() not in {"N/A", "NA"}
+        and len(value) <= 30
+        and not any(char.isspace() for char in value)
+    )
+
+
+def generate_item_id():
+    while True:
+        item_id = f"ITEM-{uuid4().hex[:12].upper()}"
+        if not item_id_exists(item_id):
+            return item_id
 
 
 def valid_text_fields(record, keys):
@@ -596,9 +600,8 @@ def remove_claim_proof_image(filename):
         proof_file.unlink()
 
 
-def prepare_item(request_form, item_id=""):
+def prepare_item(request_form):
     keys = (
-        "item_id",
         "name",
         "category",
         "status",
@@ -607,12 +610,10 @@ def prepare_item(request_form, item_id=""):
         "date_reported",
         "contact",
     )
-    record = {
+    return {
         key: request_form.get(key, "").strip()
         for key in keys
     }
-    record["item_id"] = (record["item_id"] or item_id).upper()
-    return record
 
 
 def can_view_contact(record, current_user):
@@ -1081,13 +1082,18 @@ def add():
         return redirect(url_for("login"))
     if request.method == "POST":
         record = prepare_item(request.form)
+        id_mode = request.form.get("item_id_mode", "manual").strip()
+        record["item_id"] = (
+            request.form.get("item_id", "").strip().upper()
+            if id_mode == "manual"
+            else ""
+        )
         selected_category = request.form.get("category", "").strip()
         custom_category = request.form.get("category_other", "").strip()
         record["category"] = (
             custom_category if selected_category == "Other" else selected_category
         )
         text_keys = (
-            "item_id",
             "name",
             "category",
             "status",
@@ -1096,7 +1102,11 @@ def add():
             "date_reported",
             "contact",
         )
-        if selected_category not in CATEGORY_CHOICES:
+        if id_mode not in {"manual", "automatic"}:
+            flash("Choose whether to enter your own ID or generate one.", "error")
+        elif id_mode == "manual" and not valid_item_id(record["item_id"]):
+            flash("Item ID is required, must be unique, and cannot be N/A.", "error")
+        elif selected_category not in CATEGORY_CHOICES:
             flash("Choose a valid item category.", "error")
         elif selected_category == "Other" and not custom_category:
             flash("Specify the item category when choosing Other.", "error")
@@ -1104,17 +1114,17 @@ def add():
             flash("The specified category is too long.", "error")
         elif not valid_text_fields(record, text_keys):
             flash("Complete all fields.", "error")
-        elif not valid_item_id(record["item_id"]):
-            flash("Item ID is required and cannot be N/A.", "error")
         elif record["status"] not in VALID_STATUSES:
             flash("Invalid item status.", "error")
         elif not valid_date(record["date_reported"]):
             flash("Date lost or found must use YYYY-MM-DD format.", "error")
-        elif len(record["item_id"]) > 30 or len(record["description"]) > 2000:
-            flash("Item ID or description is too long.", "error")
-        elif item_id_exists(record["item_id"]):
+        elif len(record["name"]) > 150 or len(record["description"]) > 2000:
+            flash("Item name or description is too long.", "error")
+        elif id_mode == "manual" and item_id_exists(record["item_id"]):
             flash("Item ID already exists.", "error")
         else:
+            if id_mode == "automatic":
+                record["item_id"] = generate_item_id()
             try:
                 record["image_path"] = save_item_image(request.files.get("photo"))
             except ValueError as error:
@@ -1124,6 +1134,8 @@ def add():
                     category_choices=CATEGORY_CHOICES,
                     selected_category=selected_category,
                     custom_category=custom_category,
+                    id_mode=id_mode,
+                    item_id_value=record["item_id"],
                 )
             moderation_status = (
                 "Approved" if current_user["role"] == "admin" else "Pending"
@@ -1161,12 +1173,19 @@ def add():
             except sqlite3.IntegrityError:
                 remove_item_image(record["image_path"])
                 if item_id_exists(record["item_id"]):
-                    flash("Item ID already exists.", "error")
+                    flash(
+                        "Item ID already exists."
+                        if id_mode == "manual"
+                        else "Unable to generate a unique item ID. Please try again.",
+                        "error",
+                    )
                     return render_template(
                         "add.html",
                         category_choices=CATEGORY_CHOICES,
                         selected_category=selected_category,
                         custom_category=custom_category,
+                        id_mode=id_mode,
+                        item_id_value=record["item_id"],
                     )
                 raise
             except Exception:
@@ -1175,10 +1194,13 @@ def add():
             items.insert(record["item_id"], record)
             if moderation_status == "Approved":
                 match(record)
-                flash("Report saved; possible matches checked.", "success")
+                flash(
+                    f"Report saved as {record['item_id']}; possible matches checked.",
+                    "success",
+                )
             else:
                 flash(
-                    "Report submitted for admin review. It will appear after approval.",
+                    f"Report {record['item_id']} submitted for admin review. It will appear after approval.",
                     "success",
                 )
             return redirect(url_for("index"))
@@ -1192,6 +1214,16 @@ def add():
         ),
         custom_category=(
             request.form.get("category_other", "").strip()
+            if request.method == "POST"
+            else ""
+        ),
+        id_mode=(
+            request.form.get("item_id_mode", "manual").strip()
+            if request.method == "POST"
+            else "manual"
+        ),
+        item_id_value=(
+            request.form.get("item_id", "").strip()
             if request.method == "POST"
             else ""
         ),

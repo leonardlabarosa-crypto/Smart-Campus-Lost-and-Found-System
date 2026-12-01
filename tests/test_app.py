@@ -71,6 +71,7 @@ class ApplicationTests(unittest.TestCase):
     ):
         data = {
             "csrf_token": self.csrf(),
+            "item_id_mode": "manual",
             "item_id": item_id,
             "name": "Blue laptop",
             "category": "Electronics",
@@ -99,6 +100,16 @@ class ApplicationTests(unittest.TestCase):
                 record["moderation_status"] = "Approved"
                 application.items.update(normalized_id, record)
         return response
+
+    def latest_item_id(self):
+        with self.client.session_transaction() as session:
+            owner_id = session["uid"]
+        with application.database() as connection:
+            row = connection.execute(
+                "SELECT item_id FROM items WHERE owner_id=? ORDER BY rowid DESC LIMIT 1",
+                (owner_id,),
+            ).fetchone()
+        return row["item_id"]
 
     def submit_claim(self, item_id, message):
         proof = BytesIO()
@@ -956,10 +967,12 @@ class ApplicationTests(unittest.TestCase):
         self.assertIn(b'<select id="category" name="category" required>', add_page.data)
         self.assertIn(b">Electronics</option>", add_page.data)
         self.assertIn(b">Other</option>", add_page.data)
+        self.assertIn(b'name="item_id_mode"', add_page.data)
+        self.assertIn(b'name="item_id"', add_page.data)
 
         data = {
             "csrf_token": self.csrf(),
-            "item_id": "CUSTOM01",
+            "item_id_mode": "automatic",
             "name": "Student instrument",
             "category": "Other",
             "category_other": "",
@@ -977,8 +990,9 @@ class ApplicationTests(unittest.TestCase):
         data["category_other"] = "Musical instruments"
         added = self.client.post("/add", data=data)
         self.assertEqual(added.status_code, 302)
+        generated_id = self.latest_item_id()
         self.assertEqual(
-            application.items.search("CUSTOM01")["category"],
+            application.items.search(generated_id)["category"],
             "Musical instruments",
         )
 
@@ -988,7 +1002,7 @@ class ApplicationTests(unittest.TestCase):
             ).fetchone()["id"]
         with self.client.session_transaction() as session:
             session["uid"] = admin_id
-        edit_page = self.client.get("/edit/CUSTOM01")
+        edit_page = self.client.get(f"/edit/{generated_id}")
         self.assertIn(b'value="Musical instruments"', edit_page.data)
 
         data.update(
@@ -998,32 +1012,69 @@ class ApplicationTests(unittest.TestCase):
                 "category_other": "",
             }
         )
-        updated = self.client.post("/edit/CUSTOM01", data=data)
+        updated = self.client.post(f"/edit/{generated_id}", data=data)
         self.assertEqual(updated.status_code, 302)
         self.assertEqual(
-            application.items.search("CUSTOM01")["category"],
+            application.items.search(generated_id)["category"],
             "Electronics",
         )
 
-    def test_item_id_is_required_unique_and_not_na(self):
+    def test_item_id_is_generated_and_unique(self):
         self.register()
         self.login()
 
-        for invalid_id in ("N/A", "n/a"):
-            response = self.add_item(item_id=invalid_id)
-            self.assertEqual(response.status_code, 200)
-            self.assertIn(b"Item ID is required and cannot be N/A.", response.data)
-            self.assertIsNone(application.items.search(invalid_id))
+        first = self.client.post(
+            "/add",
+            data={
+                "csrf_token": self.csrf(),
+                "item_id_mode": "automatic",
+                "name": "First test item",
+                "category": "Electronics",
+                "status": "Found",
+                "description": "First item for generated ID test",
+                "location": "Library",
+                "date_reported": "2026-11-28",
+                "contact": "private@example.edu",
+            },
+            follow_redirects=True,
+        )
+        self.assertEqual(first.status_code, 200)
+        first_id = self.latest_item_id()
 
-        self.assertEqual(self.add_item(item_id="ITEM-104").status_code, 302)
-        duplicate = self.add_item(item_id="item-104")
+        second = self.client.post(
+            "/add",
+            data={
+                "csrf_token": self.csrf(),
+                "item_id_mode": "automatic",
+                "name": "Second test item",
+                "category": "Electronics",
+                "status": "Found",
+                "description": "Second item for generated ID test",
+                "location": "Library",
+                "date_reported": "2026-11-28",
+                "contact": "private@example.edu",
+            },
+            follow_redirects=True,
+        )
+        self.assertEqual(second.status_code, 200)
+        second_id = self.latest_item_id()
+        self.assertRegex(first_id, r"^ITEM-[A-F0-9]{12}$")
+        self.assertRegex(second_id, r"^ITEM-[A-F0-9]{12}$")
+        self.assertNotEqual(first_id, second_id)
+        self.assertIn(first_id.encode(), first.data)
+        self.assertIn(second_id.encode(), second.data)
+        with application.database() as connection:
+            generated_count = connection.execute(
+                "SELECT COUNT(DISTINCT item_id) FROM items"
+            ).fetchone()[0]
+        self.assertEqual(generated_count, 2)
+
+        manual_report = self.add_item(item_id="PERSONAL-ID-42")
+        self.assertEqual(manual_report.status_code, 302)
+        self.assertIsNotNone(application.items.search("PERSONAL-ID-42"))
+        duplicate = self.add_item(item_id="PERSONAL-ID-42")
         self.assertEqual(duplicate.status_code, 200)
         self.assertIn(b"Item ID already exists.", duplicate.data)
-        with application.database() as connection:
-            count = connection.execute(
-                "SELECT COUNT(*) FROM items WHERE item_id='ITEM-104'"
-            ).fetchone()[0]
-        self.assertEqual(count, 1)
 
     def test_students_can_mark_lost_reports_found_and_notify_reporter(self):
         self.register("owner", "OwnerPass123")
