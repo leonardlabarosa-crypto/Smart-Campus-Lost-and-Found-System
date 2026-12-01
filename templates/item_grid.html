@@ -1,6 +1,6 @@
 {% if show_search|default(true) %}
   <form class="searchbar" action="/search">
-    <input name="q" placeholder="Search items, category, or location…" aria-label="Search items">
+    <input name="q" value="{{ query|default('') }}" placeholder="Search items, category, or location…" aria-label="Search items">
     <button type="submit">Search</button>
   </form>
 {% endif %}

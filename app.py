@@ -19,6 +19,7 @@ from flask import (
     Flask,
     abort,
     flash,
+    g,
     redirect,
     render_template,
     request,
@@ -27,14 +28,26 @@ from flask import (
     url_for,
 )
 from PIL import Image, UnidentifiedImageError
-from werkzeug.exceptions import RequestEntityTooLarge
+from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from data_structures import HashTable
 
 
 app = Flask(__name__)
-app.secret_key = os.getenv("SECRET_KEY", "development-only-change-me")
+DEBUG_MODE = os.getenv("FLASK_DEBUG", "false").lower() == "true"
+configured_secret_key = os.getenv("SECRET_KEY", "").strip()
+if configured_secret_key.startswith(("replace-", "your-")):
+    configured_secret_key = ""
+if not configured_secret_key:
+    if not DEBUG_MODE:
+        raise RuntimeError(
+            "Set a non-placeholder SECRET_KEY before starting outside local development."
+        )
+    configured_secret_key = token_urlsafe(32)
+elif len(configured_secret_key) < 32:
+    raise RuntimeError("SECRET_KEY must be at least 32 characters long.")
+app.secret_key = configured_secret_key
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
@@ -98,6 +111,7 @@ def init():
                 password TEXT NOT NULL,
                 role TEXT NOT NULL CHECK(role IN ('student','admin')),
                 email TEXT,
+                contact TEXT,
                 user_type TEXT NOT NULL DEFAULT 'Student'
                     CHECK(user_type IN ('Student','Faculty','Staff')),
                 password_reset_required INTEGER NOT NULL DEFAULT 0
@@ -167,6 +181,8 @@ def init():
         }
         if "email" not in user_columns:
             c.execute("ALTER TABLE users ADD COLUMN email TEXT")
+        if "contact" not in user_columns:
+            c.execute("ALTER TABLE users ADD COLUMN contact TEXT")
         if "password_reset_required" not in user_columns:
             c.execute(
                 "ALTER TABLE users ADD COLUMN password_reset_required INTEGER NOT NULL DEFAULT 0"
@@ -217,8 +233,8 @@ def init():
             if not admin_password:
                 admin_password = token_hex(18)
                 app.logger.warning(
-                    "Generated initial admin password: %s. Set ADMIN_PASSWORD before restarting.",
-                    admin_password,
+                    "No ADMIN_PASSWORD configured for the initial administrator; "
+                    "set it and restart before using the account."
                 )
             c.execute(
                 "INSERT INTO users(username,password,role) VALUES(?,?,?)",
@@ -298,9 +314,24 @@ def load():
         items.insert(record["item_id"], record)
 
 
+def item_by_id(item_id):
+    with database() as c:
+        row = c.execute(
+            "SELECT * FROM items WHERE item_id=?",
+            (item_id,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def all_items():
+    with database() as c:
+        rows = c.execute("SELECT * FROM items").fetchall()
+    return [dict(row) for row in rows]
+
+
 def save(record):
     with database() as c:
-        c.execute(
+        cursor = c.execute(
             """
             UPDATE items SET name=?,category=?,status=?,description=?,
             location=?,date_reported=?,contact=?,image_path=? WHERE item_id=?
@@ -317,11 +348,13 @@ def save(record):
                 record["item_id"],
             ),
         )
-    items.update(record["item_id"], record)
+        if cursor.rowcount != 1:
+            abort(404)
+    items.insert(record["item_id"], record)
 
 
 def delete_item(item_id):
-    record = items.search(item_id)
+    record = item_by_id(item_id)
     with database() as c:
         claim_proof_paths = [
             row["proof_image_path"]
@@ -330,7 +363,9 @@ def delete_item(item_id):
                 (item_id,),
             ).fetchall()
         ]
-        c.execute("DELETE FROM items WHERE item_id=?", (item_id,))
+        cursor = c.execute("DELETE FROM items WHERE item_id=?", (item_id,))
+        if cursor.rowcount != 1:
+            abort(404)
     items.delete(item_id)
     if record:
         remove_item_image(record.get("image_path"))
@@ -345,7 +380,7 @@ def user():
     with database() as c:
         row = c.execute(
             """
-            SELECT id,username,role,email,user_type,password_reset_required
+            SELECT id,username,role,email,contact,user_type,password_reset_required
             FROM users WHERE id=?
             """,
             (uid,),
@@ -391,29 +426,50 @@ def score(a, b):
 def match(report):
     if report.get("moderation_status") != "Approved":
         return
-    for existing in items.values():
+    match_index = HashTable()
+    for record in all_items():
+        match_index.insert(record["item_id"], record)
+    notification_rows = []
+    created = datetime.now().isoformat(timespec="seconds")
+    for existing in match_index.values():
         if (
             existing.get("moderation_status") == "Approved"
             and existing["item_id"] != report["item_id"]
             and {existing["status"], report["status"]} == {"Lost", "Found"}
             and score(existing, report) >= 4
         ):
-            notify(
-                existing.get("owner_id"),
-                f"Possible match: {report['name']} ({report['item_id']}). Review the report.",
-                report["item_id"],
+            notifications = (
+                (
+                    existing.get("owner_id"),
+                    f"Possible match: {report['name']} ({report['item_id']}). Review the report.",
+                    report["item_id"],
+                ),
+                (
+                    report.get("owner_id"),
+                    f"Possible match: {existing['name']} ({existing['item_id']}). Review the report.",
+                    existing["item_id"],
+                ),
             )
-            notify(
-                report.get("owner_id"),
-                f"Possible match: {existing['name']} ({existing['item_id']}). Review the report.",
-                existing["item_id"],
+            notification_rows.extend(
+                (owner_id, message, item_id, created)
+                for owner_id, message, item_id in notifications
+                if owner_id
+            )
+    if notification_rows:
+        with database() as c:
+            c.executemany(
+                """
+                INSERT INTO notifications(user_id,message,item_id,created)
+                VALUES(?,?,?,?)
+                """,
+                notification_rows,
             )
 
 
 def published_items():
     return [
         record
-        for record in items.values()
+        for record in all_items()
         if record.get("moderation_status") == "Approved"
     ]
 
@@ -440,7 +496,7 @@ def valid_item_id(value):
 
 def valid_item_text(value):
     return isinstance(value, str) and all(
-        char.isalnum() or char.isspace() for char in value
+        char.isprintable() or char in "\r\n\t" for char in value
     )
 
 
@@ -472,6 +528,50 @@ def valid_email(value):
         and len(value) <= 254
         and EMAIL_PATTERN.fullmatch(value) is not None
     )
+
+
+CONTACT_PHONE_PATTERNS = (
+    re.compile(r"09\d{9}"),
+    re.compile(r"\+639\d{9}"),
+    re.compile(r"639\d{9}"),
+)
+GMAIL_PATTERN = re.compile(
+    r"([A-Za-z0-9](?:[A-Za-z0-9.+]*[A-Za-z0-9])?)@gmail\.com",
+    re.IGNORECASE,
+)
+CONTACT_ERROR = "Please enter a valid contact number or Gmail address."
+
+
+def normalize_contact(value):
+    if not isinstance(value, str):
+        return None
+
+    contact = value.strip()
+    if not contact:
+        return None
+
+    if any(pattern.fullmatch(contact) for pattern in CONTACT_PHONE_PATTERNS):
+        if contact.startswith("09"):
+            return f"+63{contact[1:]}"
+        if contact.startswith("639"):
+            return f"+{contact}"
+        return contact
+
+    match = GMAIL_PATTERN.fullmatch(contact)
+    if not match:
+        return None
+    username = match.group(1)
+    if len(username) > 64 or ".." in username:
+        return None
+    return contact.lower()
+
+
+def contact_error(value):
+    if isinstance(value, str) and "@" in value:
+        return "Please enter a valid Gmail address."
+    if isinstance(value, str) and value.strip():
+        return "Please enter a valid Philippine mobile number."
+    return CONTACT_ERROR
 
 
 def password_email_settings():
@@ -572,9 +672,35 @@ def save_validated_image(upload, destination_folder):
     except (OSError, UnidentifiedImageError, Image.DecompressionBombError) as error:
         raise ValueError("The uploaded file is not a valid supported image.") from error
 
-    destination_folder.mkdir(parents=True, exist_ok=True)
     filename = f"{uuid4().hex}.jpg"
-    (destination_folder / filename).write_bytes(output.getvalue())
+    destination_path = destination_folder / filename
+    temporary_path = destination_folder / f".{uuid4().hex}.tmp"
+    try:
+        destination_folder.mkdir(parents=True, exist_ok=True)
+        with temporary_path.open("xb") as image_file:
+            image_file.write(output.getvalue())
+        os.replace(temporary_path, destination_path)
+    except OSError as error:
+        try:
+            temporary_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as cleanup_error:
+            app.logger.error(
+                "Unable to remove a partial image upload (%s)",
+                type(cleanup_error).__name__,
+                exc_info=(
+                    type(cleanup_error),
+                    cleanup_error,
+                    cleanup_error.__traceback__,
+                ),
+            )
+        app.logger.error(
+            "Unable to store an uploaded image (%s)",
+            type(error).__name__,
+            exc_info=(type(error), error, error.__traceback__),
+        )
+        raise ValueError("The image could not be saved. Please try again.") from error
     return filename
 
 
@@ -587,6 +713,19 @@ def save_claim_proof_image(upload):
     return save_validated_image(upload, CLAIM_PROOF_FOLDER)
 
 
+def remove_stored_image(image_file):
+    try:
+        image_file.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        app.logger.error(
+            "Unable to remove a stored image (%s)",
+            type(error).__name__,
+            exc_info=(type(error), error, error.__traceback__),
+        )
+
+
 def remove_item_image(image_path):
     if not image_path or not image_path.startswith("uploads/"):
         return
@@ -594,16 +733,14 @@ def remove_item_image(image_path):
     if filename != image_path[len("uploads/"):]:
         return
     image_file = UPLOAD_FOLDER / filename
-    if image_file.is_file():
-        image_file.unlink()
+    remove_stored_image(image_file)
 
 
 def remove_claim_proof_image(filename):
     if not filename or Path(filename).name != filename:
         return
     proof_file = CLAIM_PROOF_FOLDER / filename
-    if proof_file.is_file():
-        proof_file.unlink()
+    remove_stored_image(proof_file)
 
 
 def prepare_item(request_form):
@@ -640,8 +777,28 @@ def can_view_contact(record, current_user):
 
 def decorate_contacts(records):
     current_user = user()
+    claim_item_ids = set()
+    if current_user and current_user["role"] != "admin":
+        with database() as c:
+            claim_item_ids = {
+                row["item_id"]
+                for row in c.execute(
+                    """
+                    SELECT item_id FROM claims
+                    WHERE user_id=? AND status='Approved'
+                    """,
+                    (current_user["id"],),
+                ).fetchall()
+            }
     for record in records:
-        record["can_view_contact"] = can_view_contact(record, current_user)
+        record["can_view_contact"] = bool(
+            current_user
+            and (
+                current_user["role"] == "admin"
+                or record.get("owner_id") == current_user["id"]
+                or record["item_id"] in claim_item_ids
+            )
+        )
     return records
 
 
@@ -651,7 +808,7 @@ def csrf_protection():
         current_user = user()
         if current_user and current_user.get("password_reset_required"):
             return redirect(url_for("profile"))
-    if request.method == "GET":
+    if request.method != "POST":
         return None
     if request.path.startswith("/static"):
         return None
@@ -676,13 +833,93 @@ def security_headers(response):
     return response
 
 
-@app.errorhandler(RequestEntityTooLarge)
-def upload_too_large(_error):
-    return "Request is too large. Item photos must be smaller than 5 MB.", 413
+HTTP_ERROR_CONTENT = {
+    400: ("Bad request", "Check the information you submitted and try again."),
+    403: ("Access denied", "You do not have permission to view this page."),
+    404: ("Page not found", "The page or item you requested could not be found."),
+    405: ("Method not allowed", "This page does not support that type of request."),
+    409: (
+        "Request conflict",
+        "The requested change conflicts with the latest record. Refresh and try again.",
+    ),
+    413: ("Upload too large", "The request exceeds the 5 MB upload limit."),
+    500: ("Something went wrong", "We could not complete your request. Please try again later."),
+}
+
+
+def render_error_page(status_code):
+    g.rendering_error_page = True
+    title, message = HTTP_ERROR_CONTENT.get(
+        status_code,
+        ("Request failed", "We could not complete your request."),
+    )
+    return (
+        render_template(
+            "error.html",
+            status_code=status_code,
+            title=title,
+            message=message,
+        ),
+        status_code,
+    )
+
+
+@app.errorhandler(HTTPException)
+def handle_http_error(error):
+    status_code = error.code or 500
+    endpoint = request.endpoint or "<unmatched>"
+    if status_code >= 500:
+        original_error = getattr(error, "original_exception", None)
+        if original_error:
+            app.logger.error(
+                "HTTP %s at %s %s (%s)",
+                status_code,
+                request.method,
+                endpoint,
+                type(original_error).__name__,
+                exc_info=(
+                    type(original_error),
+                    original_error,
+                    original_error.__traceback__,
+                ),
+            )
+        else:
+            app.logger.error(
+                "HTTP %s at %s %s",
+                status_code,
+                request.method,
+                endpoint,
+            )
+    elif status_code >= 400:
+        app.logger.info(
+            "HTTP %s at %s %s",
+            status_code,
+            request.method,
+            endpoint,
+        )
+    return render_error_page(status_code)
+
+
+@app.errorhandler(Exception)
+def handle_unexpected_error(error):
+    app.logger.error(
+        "Unhandled exception at %s %s (%s)",
+        request.method,
+        request.endpoint or "<unmatched>",
+        type(error).__name__,
+        exc_info=(type(error), error, error.__traceback__),
+    )
+    return render_error_page(500)
 
 
 @app.context_processor
 def ctx():
+    if getattr(g, "rendering_error_page", False):
+        return {
+            "logged_user": None,
+            "unread_count": 0,
+            "csrf_token": "",
+        }
     current_user = user()
     count = 0
     if current_user:
@@ -736,7 +973,7 @@ def index():
 
 @app.route("/item/<iid>")
 def item_detail(iid):
-    record = items.search(iid)
+    record = item_by_id(iid)
     current_user = user()
     if not record or (
         record.get("moderation_status") != "Approved"
@@ -749,54 +986,103 @@ def item_detail(iid):
         "item_detail.html",
         record=decorated_record,
         current_user=current_user,
+        claim_values={},
+        claim_errors={},
     )
 
 
 @app.route("/register", methods=["GET", "POST"])
 def register():
+    field_errors = {}
     if request.method == "POST":
         name = request.form.get("username", "").strip()
         email = request.form.get("email", "").strip().lower()
+        contact = request.form.get("contact", "").strip()
+        normalized_contact = normalize_contact(contact)
         user_type = request.form.get("user_type", "").strip()
         password = request.form.get("password", "")
         if len(name) < 3 or len(name) > 50:
+            field_errors["username"] = "Username must be between 3 and 50 characters."
             flash("Username must be between 3 and 50 characters.", "error")
         elif not name.isalpha():
+            field_errors["username"] = "Use letters only for your username."
             flash(
                 "Username can contain letters only; numbers and symbols are not allowed.",
                 "error",
             )
         elif not valid_email(email):
+            field_errors["email"] = "Enter a valid recovery email address."
             flash("Enter a valid email address.", "error")
+        elif not normalized_contact:
+            field_errors["contact"] = contact_error(contact)
+            flash(contact_error(contact), "error")
         elif user_type not in VALID_USER_TYPES:
+            field_errors["user_type"] = "Choose a valid campus category."
             flash("Choose whether you are a student, faculty member, or staff member.", "error")
         elif len(password) < 8:
+            field_errors["password"] = "Password must contain at least 8 characters."
             flash("Password must contain at least 8 characters.", "error")
+        elif len(password) > 128:
+            field_errors["password"] = "Password must not exceed 128 characters."
+            flash("Password must not exceed 128 characters.", "error")
         elif not any(character.isupper() for character in password) or not any(
             character.isdigit() for character in password
         ):
+            field_errors["password"] = "Include an uppercase letter and a number."
             flash("Password must contain an uppercase letter and a number.", "error")
         else:
             try:
                 with database() as c:
                     c.execute(
                         """
-                        INSERT INTO users(username,password,role,email,user_type)
-                        VALUES(?,?,?,?,?)
+                        INSERT INTO users(username,password,role,email,contact,user_type)
+                        VALUES(?,?,?,?,?,?)
                         """,
                         (
                             name,
                             generate_password_hash(password),
                             "student",
                             email,
+                            normalized_contact,
                             user_type,
                         ),
                     )
                 flash("Account created. Log in now.", "success")
                 return redirect(url_for("login"))
             except sqlite3.IntegrityError:
+                with database() as c:
+                    if c.execute(
+                        "SELECT 1 FROM users WHERE username=?",
+                        (name,),
+                    ).fetchone():
+                        field_errors["username"] = (
+                            "That username is already registered."
+                        )
+                    if c.execute(
+                        "SELECT 1 FROM users WHERE email=? COLLATE NOCASE",
+                        (email,),
+                    ).fetchone():
+                        field_errors["email"] = (
+                            "That email address is already registered."
+                        )
                 flash("Username or email is already registered.", "error")
-    return render_template("auth.html", mode="register")
+    return render_template(
+        "auth.html",
+        mode="register",
+        username_value=request.form.get("username", "").strip()
+        if request.method == "POST"
+        else "",
+        email_value=request.form.get("email", "").strip()
+        if request.method == "POST"
+        else "",
+        user_type_value=request.form.get("user_type", "").strip()
+        if request.method == "POST"
+        else "",
+        field_errors=field_errors,
+        contact_value=request.form.get("contact", "").strip()
+        if request.method == "POST"
+        else "",
+    )
 
 
 def login_limited():
@@ -811,10 +1097,16 @@ def login_limited():
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
+    field_errors = {}
     if request.method == "POST":
         if login_limited():
             flash("Too many login attempts. Try again in 15 minutes.", "error")
-            return render_template("auth.html", mode="login")
+            return render_template(
+                "auth.html",
+                mode="login",
+                username_value=request.form.get("username", "").strip(),
+                field_errors={},
+            )
 
         address = request.remote_addr or "unknown"
         login_attempts[address].append(datetime.now())
@@ -833,8 +1125,16 @@ def login():
             if row["password_reset_required"]:
                 return redirect(url_for("profile"))
             return redirect(url_for("admin") if row["role"] == "admin" else url_for("index"))
+        field_errors["password"] = "Incorrect username or password."
         flash("Incorrect username or password.", "error")
-    return render_template("auth.html", mode="login")
+    return render_template(
+        "auth.html",
+        mode="login",
+        username_value=request.form.get("username", "").strip()
+        if request.method == "POST"
+        else "",
+        field_errors=field_errors,
+    )
 
 
 @app.route("/logout", methods=["POST"])
@@ -850,6 +1150,9 @@ def profile():
         flash("Log in to view your profile.", "error")
         return redirect(url_for("login"))
 
+    contact_value = current_user.get("contact") or ""
+    email_value = current_user.get("email") or ""
+    field_errors = {}
     if request.method == "POST":
         action = request.form.get("action", "change_password")
         current_password = request.form.get("current_password", "")
@@ -860,12 +1163,15 @@ def profile():
             ).fetchone()
 
         if action == "update_email":
-            new_email = request.form.get("email", "").strip().lower()
+            email_value = request.form.get("email", "").strip().lower()
+            new_email = email_value
             if not valid_email(new_email):
+                field_errors["email"] = "Enter a valid recovery email address."
                 flash("Enter a valid email address.", "error")
             elif not account or not check_password_hash(
                 account["password"], current_password
             ):
+                field_errors["email_password"] = "Current password is incorrect."
                 flash("Current password is incorrect.", "error")
             else:
                 try:
@@ -882,24 +1188,61 @@ def profile():
                     return redirect(url_for("profile"))
                 except sqlite3.IntegrityError:
                     flash("That email address is already associated with an account.", "error")
+        elif action == "update_contact":
+            contact_value = request.form.get("contact", "").strip()
+            normalized_contact = normalize_contact(contact_value)
+            if not normalized_contact:
+                field_errors["contact"] = contact_error(contact_value)
+                flash(contact_error(contact_value), "error")
+            elif not account or not check_password_hash(
+                account["password"], current_password
+            ):
+                field_errors["contact_password"] = "Current password is incorrect."
+                flash("Current password is incorrect.", "error")
+            else:
+                with database() as c:
+                    c.execute(
+                        "UPDATE users SET contact=? WHERE id=?",
+                        (normalized_contact, current_user["id"]),
+                    )
+                flash("Contact information updated.", "success")
+                return redirect(url_for("profile"))
         elif action == "change_password":
             new_password = request.form.get("new_password", "")
             confirm_password = request.form.get("confirm_password", "")
             if not account or not check_password_hash(
                 account["password"], current_password
             ):
+                field_errors["change_current_password"] = (
+                    "Current password is incorrect."
+                )
                 flash("Current password is incorrect.", "error")
             elif len(new_password) < 8:
+                field_errors["new_password"] = (
+                    "New password must contain at least 8 characters."
+                )
                 flash("New password must contain at least 8 characters.", "error")
             elif len(new_password) > 128:
+                field_errors["new_password"] = (
+                    "New password must not exceed 128 characters."
+                )
                 flash("New password must not exceed 128 characters.", "error")
             elif not any(character.isupper() for character in new_password) or not any(
                 character.isdigit() for character in new_password
             ):
+                field_errors["new_password"] = (
+                    "New password must include an uppercase letter and a number."
+                )
                 flash("New password must include an uppercase letter and a number.", "error")
             elif new_password != confirm_password:
+                field_errors["confirm_password"] = (
+                    "New password and confirmation do not match."
+                )
                 flash("New password and confirmation do not match.", "error")
             elif check_password_hash(account["password"], new_password):
+                field_errors["new_password"] = (
+                    "Choose a password different from your current password."
+                )
                 flash("Choose a password different from your current password.", "error")
             else:
                 with database() as c:
@@ -919,7 +1262,13 @@ def profile():
         else:
             abort(400)
 
-    return render_template("profile.html", current_user=current_user)
+    return render_template(
+        "profile.html",
+        current_user=current_user,
+        contact_value=contact_value,
+        email_value=email_value,
+        field_errors=field_errors,
+    )
 
 
 def reset_token_hash(token):
@@ -928,10 +1277,18 @@ def reset_token_hash(token):
 
 @app.route("/forgot-password", methods=["GET", "POST"])
 def forgot_password():
+    email_value = (
+        request.form.get("email", "").strip().lower()
+        if request.method == "POST"
+        else ""
+    )
+    email_error = ""
     try:
         mail_settings = password_email_settings()
     except RuntimeError as error:
-        app.logger.error("Invalid password recovery configuration: %s", error)
+        app.logger.error(
+            "Invalid password recovery configuration (%s)", type(error).__name__
+        )
         mail_settings = None
 
     if request.method == "POST":
@@ -943,14 +1300,14 @@ def forgot_password():
                 "error",
             )
         else:
-            email = request.form.get("email", "").strip().lower()
-            if not valid_email(email):
+            if not valid_email(email_value):
+                email_error = "Enter a valid email address."
                 flash("Enter a valid email address.", "error")
             else:
                 with database() as c:
                     account = c.execute(
                         "SELECT id FROM users WHERE email=? COLLATE NOCASE",
-                        (email,),
+                        (email_value,),
                     ).fetchone()
 
                 if account:
@@ -981,10 +1338,11 @@ def forgot_password():
                         + url_for("reset_password", token=token)
                     )
                     try:
-                        send_password_reset_email(email, reset_url)
+                        send_password_reset_email(email_value, reset_url)
                     except (OSError, smtplib.SMTPException, RuntimeError) as error:
                         app.logger.error(
-                            "Unable to deliver password recovery email: %s", error
+                            "Unable to deliver password recovery email (%s)",
+                            type(error).__name__,
                         )
                         with database() as c:
                             c.execute(
@@ -1005,6 +1363,8 @@ def forgot_password():
     return render_template(
         "forgot_password.html",
         recovery_available=recovery_available,
+        email_value=email_value,
+        email_error=email_error,
     )
 
 
@@ -1029,18 +1389,29 @@ def reset_password(token):
             400,
         )
 
+    field_errors = {}
     if request.method == "POST":
         password = request.form.get("password", "")
         confirmation = request.form.get("confirm_password", "")
         if len(password) < 8:
+            field_errors["password"] = (
+                "Password must contain at least 8 characters."
+            )
             flash("Password must contain at least 8 characters.", "error")
         elif len(password) > 128:
+            field_errors["password"] = "Password must not exceed 128 characters."
             flash("Password must not exceed 128 characters.", "error")
         elif not any(character.isupper() for character in password) or not any(
             character.isdigit() for character in password
         ):
+            field_errors["password"] = (
+                "Password must include an uppercase letter and a number."
+            )
             flash("Password must include an uppercase letter and a number.", "error")
         elif password != confirmation:
+            field_errors["confirm_password"] = (
+                "Password and confirmation do not match."
+            )
             flash("Password and confirmation do not match.", "error")
         else:
             with database() as c:
@@ -1059,7 +1430,11 @@ def reset_password(token):
             flash("Password reset complete. You can now log in.", "success")
             return redirect(url_for("login"))
 
-    return render_template("reset_password.html", valid_token=True)
+    return render_template(
+        "reset_password.html",
+        valid_token=True,
+        field_errors=field_errors,
+    )
 
 
 @app.route("/search")
@@ -1082,7 +1457,11 @@ def search():
             )
         ).lower()
     ]
-    return render_template("home.html", records=decorate_contacts(records))
+    return render_template(
+        "home.html",
+        records=decorate_contacts(records),
+        query=query,
+    )
 
 
 @app.route("/add", methods=["GET", "POST"])
@@ -1091,8 +1470,11 @@ def add():
     if not current_user:
         flash("Log in first.", "error")
         return redirect(url_for("login"))
+    form_values = {}
+    field_errors = {}
     if request.method == "POST":
         record = prepare_item(request.form)
+        form_values = record
         id_mode = request.form.get("item_id_mode", "manual").strip()
         record["item_id"] = (
             request.form.get("item_id", "").strip().upper()
@@ -1111,51 +1493,83 @@ def add():
             "description",
             "location",
             "date_reported",
-            "contact",
         )
+        normalized_contact = normalize_contact(record["contact"])
         if id_mode not in {"manual", "automatic"}:
+            field_errors["item_id_mode"] = "Choose how to assign an item ID."
             flash("Choose whether to enter your own ID or generate one.", "error")
         elif id_mode == "manual" and not valid_item_id(record["item_id"]):
+            field_errors["item_id"] = (
+                "Use a unique ID with letters and numbers only; N/A is not allowed."
+            )
             flash(
                 "Item ID is required, must use letters and numbers only with no spaces, "
                 "and cannot be N/A.",
                 "error",
             )
         elif selected_category not in CATEGORY_CHOICES:
+            field_errors["category"] = "Choose a valid item category."
             flash("Choose a valid item category.", "error")
         elif selected_category == "Other" and not custom_category:
+            field_errors["category_other"] = "Specify the item category."
             flash("Specify the item category when choosing Other.", "error")
         elif selected_category == "Other" and len(custom_category) > 100:
+            field_errors["category_other"] = "The specified category is too long."
             flash("The specified category is too long.", "error")
         elif not valid_text_fields(record, text_keys):
+            field_errors.update(
+                {
+                    key: "This field is required."
+                    for key in text_keys
+                    if not record[key].strip()
+                }
+            )
             flash("Complete all fields.", "error")
+        elif not normalized_contact:
+            field_errors["contact"] = contact_error(record["contact"])
+            flash(contact_error(record["contact"]), "error")
         elif not all(
             valid_item_text(record[key])
             for key in ("name", "description", "location")
         ):
+            for key in ("name", "description", "location"):
+                if not valid_item_text(record[key]):
+                    field_errors[key] = "Remove unsupported control characters."
             flash(
-                "Item name, description, and location may contain letters, numbers, "
-                "and spaces only.",
+                "Remove unsupported control characters from the item details.",
                 "error",
             )
         elif record["status"] not in VALID_STATUSES:
+            field_errors["status"] = "Choose Lost or Found."
             flash("Invalid item status.", "error")
         elif not valid_date(record["date_reported"]):
+            field_errors["date_reported"] = "Enter a valid report date."
             flash("Date lost or found must use YYYY-MM-DD format.", "error")
         elif (
             len(record["name"]) > 150
             or len(record["location"]) > 200
             or len(record["description"]) > 2000
         ):
+            if len(record["name"]) > 150:
+                field_errors["name"] = "Item name must be 150 characters or fewer."
+            if len(record["location"]) > 200:
+                field_errors["location"] = "Location must be 200 characters or fewer."
+            if len(record["description"]) > 2000:
+                field_errors["description"] = (
+                    "Description must be 2,000 characters or fewer."
+                )
             flash("Item name, location, or description is too long.", "error")
         elif id_mode == "manual" and item_id_exists(record["item_id"]):
+            field_errors["item_id"] = "This item ID is already in use."
             flash("Item ID already exists.", "error")
         else:
+            record["contact"] = normalized_contact
             if id_mode == "automatic":
                 record["item_id"] = generate_item_id()
             try:
                 record["image_path"] = save_item_image(request.files.get("photo"))
             except ValueError as error:
+                field_errors["photo"] = str(error)
                 flash(str(error), "error")
                 return render_template(
                     "add.html",
@@ -1164,6 +1578,8 @@ def add():
                     custom_category=custom_category,
                     id_mode=id_mode,
                     item_id_value=record["item_id"],
+                    form_values=form_values,
+                    field_errors=field_errors,
                 )
             moderation_status = (
                 "Approved" if current_user["role"] == "admin" else "Pending"
@@ -1201,6 +1617,7 @@ def add():
             except sqlite3.IntegrityError:
                 remove_item_image(record["image_path"])
                 if item_id_exists(record["item_id"]):
+                    field_errors["item_id"] = "This item ID is already in use."
                     flash(
                         "Item ID already exists."
                         if id_mode == "manual"
@@ -1214,6 +1631,8 @@ def add():
                         custom_category=custom_category,
                         id_mode=id_mode,
                         item_id_value=record["item_id"],
+                        form_values=form_values,
+                        field_errors=field_errors,
                     )
                 raise
             except Exception:
@@ -1234,6 +1653,8 @@ def add():
             return redirect(url_for("index"))
     return render_template(
         "add.html",
+        form_values=form_values,
+        field_errors=field_errors,
         category_choices=CATEGORY_CHOICES,
         selected_category=(
             request.form.get("category", "").strip()
@@ -1261,14 +1682,13 @@ def add():
 @app.route("/edit/<iid>", methods=["GET", "POST"])
 def edit(iid):
     current_user = user()
-    record = items.search(iid)
+    record = item_by_id(iid)
     if not current_user:
         return redirect(url_for("login"))
     if current_user["role"] != "admin":
         abort(403)
     if not record:
-        flash("Record not found.", "error")
-        return redirect(url_for("index"))
+        abort(404)
     selected_category = (
         record["category"]
         if record["category"] in ITEM_CATEGORIES
@@ -1279,6 +1699,7 @@ def edit(iid):
         if selected_category == "Other"
         else ""
     )
+    field_errors = {}
     if request.method == "POST":
         candidate = dict(record)
         selected_category = request.form.get("category", "").strip()
@@ -1297,49 +1718,86 @@ def edit(iid):
             "contact",
         ):
             candidate[key] = request.form.get(key, "").strip()
+        normalized_contact = normalize_contact(candidate["contact"])
         if selected_category not in CATEGORY_CHOICES:
+            field_errors["category"] = "Choose a valid item category."
             flash("Choose a valid item category.", "error")
         elif selected_category == "Other" and not custom_category:
+            field_errors["category_other"] = "Specify the item category."
             flash("Specify the item category when choosing Other.", "error")
         elif selected_category == "Other" and len(custom_category) > 100:
+            field_errors["category_other"] = "The specified category is too long."
             flash("The specified category is too long.", "error")
         elif not valid_text_fields(
             candidate,
-            ("name", "category", "status", "description", "location", "date_reported", "contact"),
+            ("name", "category", "status", "description", "location", "date_reported"),
         ):
+            required_keys = (
+                "name",
+                "category",
+                "status",
+                "description",
+                "location",
+                "date_reported",
+            )
+            field_errors.update(
+                {
+                    key: "This field is required."
+                    for key in required_keys
+                    if not candidate[key].strip()
+                }
+            )
             flash("Complete all fields.", "error")
+        elif not normalized_contact:
+            field_errors["contact"] = contact_error(candidate["contact"])
+            flash(contact_error(candidate["contact"]), "error")
         elif not all(
             valid_item_text(candidate[key])
             for key in ("name", "description", "location")
         ):
+            for key in ("name", "description", "location"):
+                if not valid_item_text(candidate[key]):
+                    field_errors[key] = "Remove unsupported control characters."
             flash(
-                "Item name, description, and location may contain letters, numbers, "
-                "and spaces only.",
+                "Remove unsupported control characters from the item details.",
                 "error",
             )
         elif candidate["status"] not in VALID_STATUSES:
+            field_errors["status"] = "Choose a valid report type."
             flash("Invalid item status.", "error")
         elif not valid_date(candidate["date_reported"]):
+            field_errors["date_reported"] = "Enter a valid report date."
             flash("Date lost or found must use YYYY-MM-DD format.", "error")
         elif (
             len(candidate["name"]) > 150
             or len(candidate["location"]) > 200
             or len(candidate["description"]) > 2000
         ):
+            if len(candidate["name"]) > 150:
+                field_errors["name"] = "Item name must be 150 characters or fewer."
+            if len(candidate["location"]) > 200:
+                field_errors["location"] = "Location must be 200 characters or fewer."
+            if len(candidate["description"]) > 2000:
+                field_errors["description"] = (
+                    "Description must be 2,000 characters or fewer."
+                )
             flash("Item name, location, or description is too long.", "error")
         else:
+            candidate["contact"] = normalized_contact
             old_image_path = record.get("image_path")
             remove_photo = request.form.get("remove_photo") == "yes"
             try:
                 uploaded_path = save_item_image(request.files.get("photo"))
             except ValueError as error:
+                field_errors["photo"] = str(error)
                 flash(str(error), "error")
                 return render_template(
                     "edit.html",
-                    r=record,
+                    r=candidate,
                     category_choices=CATEGORY_CHOICES,
                     selected_category=selected_category,
                     custom_category=custom_category,
+                    field_errors=field_errors,
                 )
             candidate["image_path"] = (
                 uploaded_path
@@ -1357,24 +1815,24 @@ def edit(iid):
             return redirect(url_for("index"))
     return render_template(
         "edit.html",
-        r=record,
+        r=candidate if request.method == "POST" else record,
         category_choices=CATEGORY_CHOICES,
         selected_category=selected_category,
         custom_category=custom_category,
+        field_errors=field_errors,
     )
 
 
 @app.route("/delete/<iid>", methods=["POST"])
 def delete(iid):
     current_user = user()
-    record = items.search(iid)
+    record = item_by_id(iid)
     if not current_user:
         return redirect(url_for("login"))
     if current_user["role"] != "admin":
         abort(403)
     if not record:
-        flash("Record not found.", "error")
-        return redirect(url_for("index"))
+        abort(404)
     with database() as c:
         has_claims = c.execute(
             "SELECT 1 FROM claims WHERE item_id=? LIMIT 1",
@@ -1518,83 +1976,114 @@ def clear_all_notifications():
 @app.route("/claim/<iid>", methods=["POST"])
 def claim(iid):
     current_user = user()
-    record = items.search(iid)
+    record = item_by_id(iid)
     message = request.form.get("message", "").strip()
     if not current_user:
         return redirect(url_for("login"))
+    if not record:
+        abort(404)
     if (
-        not record
-        or record.get("moderation_status") != "Approved"
+        record.get("moderation_status") != "Approved"
         or record["status"] != "Found"
         or current_user["role"] != "student"
         or record.get("owner_id") == current_user["id"]
-        or not message
-        or len(message) > 1000
     ):
         flash("Cannot submit claim; check item and claim details.", "error")
-    else:
-        try:
-            proof_image_path = save_claim_proof_image(
-                request.files.get("proof_image")
-            )
-        except ValueError as error:
-            flash(str(error), "error")
-            return redirect(url_for("index"))
-        if not proof_image_path:
-            flash("Upload a proof photo before submitting your claim.", "error")
-            return redirect(url_for("index"))
+        return redirect(url_for("index"))
 
-        old_proof_path = None
-        duplicate_claim = False
-        try:
-            with database() as c:
-                existing_claim = c.execute(
+    def render_claim_error(message_error=None, proof_error=None):
+        decorated_record = dict(record)
+        decorated_record["can_view_contact"] = can_view_contact(
+            record,
+            current_user,
+        )
+        return render_template(
+            "item_detail.html",
+            record=decorated_record,
+            current_user=current_user,
+            claim_values={"message": message},
+            claim_errors={
+                "message": message_error,
+                "proof_image": proof_error,
+            },
+        )
+
+    if not message:
+        message_error = "Enter claim details."
+        flash(message_error, "error")
+        return render_claim_error(message_error=message_error)
+    if len(message) > 1000:
+        message_error = "Claim details must be 1,000 characters or fewer."
+        flash(message_error, "error")
+        return render_claim_error(message_error=message_error)
+
+    try:
+        proof_image_path = save_claim_proof_image(
+            request.files.get("proof_image")
+        )
+    except ValueError as error:
+        flash(str(error), "error")
+        return render_claim_error(proof_error=str(error))
+    if not proof_image_path:
+        message_error = "Upload a proof photo before submitting your claim."
+        flash(message_error, "error")
+        return render_claim_error(proof_error=message_error)
+
+    old_proof_path = None
+    duplicate_claim = False
+    try:
+        with database() as c:
+            existing_claim = c.execute(
+                """
+                SELECT id,status,proof_image_path FROM claims
+                WHERE item_id=? AND user_id=?
+                """,
+                (iid, current_user["id"]),
+            ).fetchone()
+            if existing_claim and existing_claim["status"] != "Rejected":
+                duplicate_claim = True
+            elif existing_claim:
+                old_proof_path = existing_claim["proof_image_path"]
+                c.execute(
                     """
-                    SELECT id,status,proof_image_path FROM claims
-                    WHERE item_id=? AND user_id=?
+                    UPDATE claims
+                    SET message=?,proof_image_path=?,pickup_location=NULL,
+                        status='Pending'
+                    WHERE id=?
                     """,
-                    (iid, current_user["id"]),
-                ).fetchone()
-                if existing_claim and existing_claim["status"] != "Rejected":
-                    duplicate_claim = True
-                elif existing_claim:
-                    old_proof_path = existing_claim["proof_image_path"]
-                    c.execute(
-                        """
-                        UPDATE claims
-                        SET message=?,proof_image_path=?,pickup_location=NULL,
-                            status='Pending'
-                        WHERE id=?
-                        """,
-                        (message, proof_image_path, existing_claim["id"]),
-                    )
-                else:
-                    c.execute(
-                        """
-                        INSERT INTO claims
-                        (item_id,user_id,message,proof_image_path)
-                        VALUES(?,?,?,?)
-                        """,
-                        (iid, current_user["id"], message, proof_image_path),
-                    )
-        except sqlite3.IntegrityError:
-            remove_claim_proof_image(proof_image_path)
-            flash("You have already submitted a claim for this item.", "error")
-        except sqlite3.Error:
-            remove_claim_proof_image(proof_image_path)
-            raise
-        else:
-            if duplicate_claim:
-                remove_claim_proof_image(proof_image_path)
-                flash("You have already submitted a claim for this item.", "error")
-            else:
-                remove_claim_proof_image(old_proof_path)
-                notify(
-                    record.get("owner_id"),
-                    f"Claim request submitted for {iid}; admin will review.",
-                    iid,
+                    (message, proof_image_path, existing_claim["id"]),
                 )
-                flash("Claim sent for admin review with proof photo.", "success")
+            else:
+                c.execute(
+                    """
+                    INSERT INTO claims
+                    (item_id,user_id,message,proof_image_path)
+                    VALUES(?,?,?,?)
+                    """,
+                    (iid, current_user["id"], message, proof_image_path),
+                )
+    except sqlite3.IntegrityError:
+        remove_claim_proof_image(proof_image_path)
+        message_error = "You have already submitted a claim for this item."
+        flash(message_error, "error")
+        return render_claim_error(message_error=message_error)
+    except sqlite3.Error:
+        remove_claim_proof_image(proof_image_path)
+        raise
+
+    if duplicate_claim:
+        remove_claim_proof_image(proof_image_path)
+        message_error = "You have already submitted a claim for this item."
+        flash(message_error, "error")
+        return render_claim_error(message_error=message_error)
+
+    remove_claim_proof_image(old_proof_path)
+    notify(
+        record.get("owner_id"),
+        f"Claim request submitted for {iid}; admin will review.",
+        iid,
+    )
+    flash("Claim sent for admin review with proof photo.", "success")
     return redirect(url_for("index"))
 
 
@@ -1688,7 +2177,7 @@ def admin():
             ).fetchall()
         }
 
-    all_records = items.values()
+    all_records = all_items()
     all_records.sort(key=lambda record: record.get("created_at", ""), reverse=True)
     for record in all_records:
         record["owner_name"] = owner_names.get(record["item_id"], "Unknown")
@@ -1750,7 +2239,7 @@ def review_report(iid, decision):
     decisions = {"approve": "Approved", "reject": "Rejected"}
     if decision not in decisions:
         abort(404)
-    record = items.search(iid)
+    record = item_by_id(iid)
     if not record:
         abort(404)
     if record.get("moderation_status") != "Pending":
@@ -1773,7 +2262,7 @@ def review_report(iid, decision):
 
     updated_record = dict(record)
     updated_record["moderation_status"] = moderation_status
-    items.update(iid, updated_record)
+    items.insert(iid, updated_record)
     if moderation_status == "Approved":
         match(updated_record)
         notify(
@@ -1804,8 +2293,7 @@ def mark_claimed(iid):
             (iid,),
         ).fetchone()
         if not item:
-            flash("Item report not found.", "error")
-            return redirect(url_for("admin") + "#reports")
+            abort(404)
         if item["moderation_status"] != "Approved":
             flash("Approve this report before changing its item status.", "error")
             return redirect(url_for("admin") + "#report-review")
@@ -1848,12 +2336,10 @@ def mark_claimed(iid):
                 (user_id, message, iid, created),
             )
 
-    record = items.search(iid)
+    record = item_by_id(iid)
     if record:
         record["status"] = "Claimed"
-        items.update(iid, record)
-    else:
-        load()
+        items.insert(iid, record)
     flash("Item marked as claimed.", "success")
     return redirect(url_for("admin") + "#reports")
 
@@ -1864,7 +2350,7 @@ def mark_found(iid):
     if not current_user:
         return redirect(url_for("login"))
 
-    record = items.search(iid)
+    record = item_by_id(iid)
     if not record:
         abort(404)
     if record.get("moderation_status") != "Approved":
@@ -1874,24 +2360,30 @@ def mark_found(iid):
             flash("Only lost items can be reported as found.", "error")
             return redirect(url_for("index"))
         if request.method == "GET":
-            return render_template("found_item.html", record=record)
+            return render_template(
+                "found_item.html",
+                record=record,
+                field_errors={},
+            )
 
         finder_name = request.form.get("finder_name", "").strip()
         contact_number = request.form.get("contact_number", "").strip()
         pickup_location = request.form.get("pickup_location", "").strip()
-        phone_digits = re.sub(r"\D", "", contact_number)
+        field_errors = {}
         if (
             not finder_name
             or len(finder_name) > 100
-            or not contact_number
-            or len(contact_number) > 30
-            or not re.fullmatch(r"[0-9+().\-\s]+", contact_number)
-            or not 7 <= len(phone_digits) <= 15
             or not pickup_location
             or len(pickup_location) > 200
         ):
+            if not finder_name or len(finder_name) > 100:
+                field_errors["finder_name"] = "Enter your name (up to 100 characters)."
+            if not pickup_location or len(pickup_location) > 200:
+                field_errors["pickup_location"] = (
+                    "Enter a pickup location (up to 200 characters)."
+                )
             flash(
-                "Enter your name, a valid contact number, and a pickup location (up to 200 characters).",
+                "Enter your name and a pickup location (up to 200 characters).",
                 "error",
             )
             return render_template(
@@ -1900,7 +2392,21 @@ def mark_found(iid):
                 finder_name=finder_name,
                 contact_number=contact_number,
                 pickup_location=pickup_location,
+                field_errors=field_errors,
             )
+        normalized_contact = normalize_contact(contact_number)
+        if not normalized_contact:
+            field_errors["contact_number"] = contact_error(contact_number)
+            flash(contact_error(contact_number), "error")
+            return render_template(
+                "found_item.html",
+                record=record,
+                finder_name=finder_name,
+                contact_number=contact_number,
+                pickup_location=pickup_location,
+                field_errors=field_errors,
+            )
+        contact_number = normalized_contact
 
         created_at = datetime.now().isoformat(timespec="seconds")
         with database() as c:
@@ -1964,7 +2470,7 @@ def mark_found(iid):
 
         updated_record = dict(record)
         updated_record["status"] = "Found"
-        items.update(iid, updated_record)
+        items.insert(iid, updated_record)
         match(updated_record)
         flash("Finder and pickup details sent to the administrator.", "success")
         return redirect(url_for("index"))
@@ -2221,10 +2727,10 @@ def review(cid, decision):
         )
 
     if decision == "Approved":
-        record = items.search(item_id)
+        record = item_by_id(item_id)
         if record:
             record["status"] = "Claimed"
-            items.update(item_id, record)
+            items.insert(item_id, record)
     flash(
         "Claim approved and item marked as claimed."
         if decision == "Approved"
@@ -2298,7 +2804,7 @@ def delete_collected_claim_item(cid):
     if not claim:
         abort(403)
     item_id = claim["item_id"]
-    if not items.search(item_id):
+    if not item_by_id(item_id):
         abort(404)
     delete_item(item_id)
     flash("Collected item report and claim history deleted.", "success")
@@ -2393,4 +2899,4 @@ load()
 
 
 if __name__ == "__main__":
-    app.run(debug=os.getenv("FLASK_DEBUG", "false").lower() == "true")
+    app.run(debug=DEBUG_MODE)

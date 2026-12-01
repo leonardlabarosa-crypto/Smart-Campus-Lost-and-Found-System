@@ -28,10 +28,12 @@
       <form method="post" action="{{ url_for('claim', iid=record.item_id) }}" enctype="multipart/form-data">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <label for="claim-message">Claim details</label>
-        <textarea id="claim-message" name="message" maxlength="1000" placeholder="Share details that help verify it belongs to you" required></textarea>
+        <textarea id="claim-message" name="message" maxlength="1000" placeholder="Share details that help verify it belongs to you" required>{{ claim_values.get('message', '') }}</textarea>
+        {% if claim_errors.get('message') %}<p class="form-hint field-error">{{ claim_errors.get('message') }}</p>{% endif %}
         <label for="claim-proof">Proof photo <span class="item-meta">(required)</span></label>
         <input class="photo-picker" id="claim-proof" type="file" name="proof_image" accept="image/jpeg,image/png,image/webp" required>
         <p class="form-hint">Upload a clear photo showing a distinctive detail of the item. JPEG, PNG, or WebP; up to 5 MB.</p>
+        {% if claim_errors.get('proof_image') %}<p class="form-hint field-error">{{ claim_errors.get('proof_image') }}</p>{% endif %}
         <button type="submit">Request to claim</button>
       </form>
     </section>

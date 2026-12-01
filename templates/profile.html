@@ -19,18 +19,36 @@
           <span class="status">{{ 'Administrator' if current_user.role=='admin' else current_user.user_type }}</span>
         </div>
       </div>
+      <h3>Contact details</h3>
+      <p style="font-size:13px;margin-top:-3px">Use a Philippine mobile number or Gmail address for item follow-up.</p>
+      <form method="post" action="{{ url_for('profile') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="action" value="update_contact">
+        <label for="profile_contact">Contact number or Gmail address</label>
+        <input id="profile_contact" name="contact" type="text" value="{{ contact_value }}" maxlength="254" autocomplete="tel" placeholder="09171234567 or student@gmail.com" required data-contact-validation aria-describedby="profile-contact-error">
+        <p class="form-hint contact-error" id="profile-contact-error" role="alert" aria-live="polite" {% if not field_errors.get('contact') %}hidden{% endif %}>{{ field_errors.get('contact', '') }}</p>
+        <label for="contact_current_password">Current password to confirm</label>
+        <div class="password-field">
+          <input id="contact_current_password" type="password" name="current_password" autocomplete="current-password" required>
+          <button class="password-toggle" type="button" data-password-toggle="contact_current_password" aria-controls="contact_current_password" aria-label="Show password" aria-pressed="false">Show</button>
+        </div>
+        {% if field_errors.get('contact_password') %}<p class="form-hint field-error">{{ field_errors.get('contact_password') }}</p>{% endif %}
+        <button class="btn-secondary" type="submit">Save contact details</button>
+      </form>
       <h3>Recovery email</h3>
       <p style="font-size:13px;margin-top:-3px">Use an email address you can access to receive password reset links.</p>
       <form method="post" action="{{ url_for('profile') }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="action" value="update_email">
         <label for="profile_email">Email address</label>
-        <input id="profile_email" type="email" name="email" value="{{ current_user.email or '' }}" maxlength="254" autocomplete="email" required>
+        <input id="profile_email" type="email" name="email" value="{{ email_value }}" maxlength="254" autocomplete="email" required>
+        {% if field_errors.get('email') %}<p class="form-hint field-error">{{ field_errors.get('email') }}</p>{% endif %}
         <label for="email_current_password">Current password to confirm</label>
         <div class="password-field">
           <input id="email_current_password" type="password" name="current_password" autocomplete="current-password" required>
           <button class="password-toggle" type="button" data-password-toggle="email_current_password" aria-controls="email_current_password" aria-label="Show password" aria-pressed="false">Show</button>
         </div>
+        {% if field_errors.get('email_password') %}<p class="form-hint field-error">{{ field_errors.get('email_password') }}</p>{% endif %}
         <button class="btn-secondary" type="submit">Save recovery email</button>
       </form>
       <div class="admin-summary-list">
@@ -50,16 +68,19 @@
           <input id="current_password" type="password" name="current_password" autocomplete="current-password" required>
           <button class="password-toggle" type="button" data-password-toggle="current_password" aria-controls="current_password" aria-label="Show password" aria-pressed="false">Show</button>
         </div>
+        {% if field_errors.get('change_current_password') %}<p class="form-hint field-error">{{ field_errors.get('change_current_password') }}</p>{% endif %}
         <label for="new_password">New password</label>
         <div class="password-field">
           <input id="new_password" type="password" name="new_password" autocomplete="new-password" minlength="8" maxlength="128" required>
           <button class="password-toggle" type="button" data-password-toggle="new_password" aria-controls="new_password" aria-label="Show password" aria-pressed="false">Show</button>
         </div>
+        {% if field_errors.get('new_password') %}<p class="form-hint field-error">{{ field_errors.get('new_password') }}</p>{% endif %}
         <label for="confirm_password">Confirm new password</label>
         <div class="password-field">
           <input id="confirm_password" type="password" name="confirm_password" autocomplete="new-password" minlength="8" maxlength="128" required>
           <button class="password-toggle" type="button" data-password-toggle="confirm_password" aria-controls="confirm_password" aria-label="Show password" aria-pressed="false">Show</button>
         </div>
+        {% if field_errors.get('confirm_password') %}<p class="form-hint field-error">{{ field_errors.get('confirm_password') }}</p>{% endif %}
         <p class="form-hint">At least 8 characters, with an uppercase letter and a number.</p>
         <button type="submit">Update password</button>
       </form>

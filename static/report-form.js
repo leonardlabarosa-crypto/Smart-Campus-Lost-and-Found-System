@@ -1,15 +1,13 @@
 "use strict";
 
 (() => {
-  const alphanumericTextPattern = /^[\p{L}\p{N}\s]+$/u;
-  document.querySelectorAll("[data-alphanumeric-text]").forEach((field) => {
+  const unsupportedControlCharacters = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/u;
+  document.querySelectorAll("[data-item-text]").forEach((field) => {
     const validate = () => {
       const value = field.value;
-      const isValid = !value || (
-        value.trim().length > 0 && alphanumericTextPattern.test(value)
-      );
+      const isValid = !unsupportedControlCharacters.test(value);
       field.setCustomValidity(
-        isValid ? "" : "Use letters, numbers, and spaces only."
+        isValid ? "" : "Remove unsupported control characters."
       );
     };
 

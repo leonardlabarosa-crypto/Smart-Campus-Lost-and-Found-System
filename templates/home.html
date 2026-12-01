@@ -45,7 +45,7 @@
     <p>Report misplaced belongings, browse found items, and help reunite campus essentials with the people who need them.</p>
     <div class="hero-actions"><a href="/add">＋ Report an item</a><a class="secondary" href="#directory">Browse items ↓</a></div>
   </section>
-  <form class="searchbar" action="/search"><input name="q" placeholder="Search by item, category, or location…" aria-label="Search items"><button type="submit">Search</button></form>
+  <form class="searchbar" action="/search"><input name="q" value="{{ query|default('') }}" placeholder="Search by item, category, or location…" aria-label="Search items"><button type="submit">Search</button></form>
   <div class="dashboard-main" id="directory">
     <div class="dash-heading"><div><div class="eyebrow">Campus item board</div><h2 style="margin-top:6px">Recent reports</h2></div><span class="item-meta">{{ records|length }} item{{ '' if records|length == 1 else 's' }} listed</span></div>
     {% with show_search=false %}

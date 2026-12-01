@@ -2,11 +2,15 @@ from io import BytesIO
 import os
 import re
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlparse
+
+os.environ["SECRET_KEY"] = "test-only-secret-key-never-use-outside-this-suite-2026"
 
 import app as application
 from PIL import Image
@@ -39,6 +43,7 @@ class ApplicationTests(unittest.TestCase):
         password="StrongPass123",
         email=None,
         user_type="Student",
+        contact="09171234567",
     ):
         email = email or f"{username}@example.edu"
         return self.client.post(
@@ -48,6 +53,7 @@ class ApplicationTests(unittest.TestCase):
                 "username": username,
                 "password": password,
                 "email": email,
+                "contact": contact,
                 "user_type": user_type,
             },
         )
@@ -79,7 +85,7 @@ class ApplicationTests(unittest.TestCase):
             "description": "Blue laptop with campus sticker",
             "location": "Library",
             "date_reported": "2026-11-28",
-            "contact": "private@example.edu",
+            "contact": "09171234567",
         }
         if photo:
             data["photo"] = photo
@@ -128,10 +134,141 @@ class ApplicationTests(unittest.TestCase):
     def test_registration_login_and_access_control(self):
         response = self.register()
         self.assertEqual(response.status_code, 302)
+        with application.database() as connection:
+            contact = connection.execute(
+                "SELECT contact FROM users WHERE username='student'"
+            ).fetchone()["contact"]
+        self.assertEqual(contact, "+639171234567")
         response = self.login()
         self.assertEqual(response.status_code, 302)
         response = self.client.get("/admin")
         self.assertEqual(response.status_code, 403)
+
+    def test_admin_password_environment_overrides_existing_account(self):
+        configured_password = "ConfiguredAdminPass123"
+        with patch.dict(
+            os.environ,
+            {
+                "ADMIN_USERNAME": "admin",
+                "ADMIN_PASSWORD": configured_password,
+            },
+        ):
+            application.init()
+
+        with application.database() as connection:
+            row = connection.execute(
+                "SELECT password,role FROM users WHERE username='admin'"
+            ).fetchone()
+        self.assertEqual(row["role"], "admin")
+        self.assertTrue(check_password_hash(row["password"], configured_password))
+        response = self.login("admin", configured_password)
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response.location.endswith("/admin"))
+
+    def test_missing_secret_key_fails_outside_local_development(self):
+        environment = os.environ.copy()
+        environment.pop("SECRET_KEY", None)
+        environment["FLASK_DEBUG"] = "false"
+        result = subprocess.run(
+            [sys.executable, "-c", "import app"],
+            cwd=Path(application.__file__).parent,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SECRET_KEY", result.stderr)
+
+    def test_generated_admin_password_is_not_written_to_logs(self):
+        with patch.dict(
+            os.environ,
+            {"ADMIN_USERNAME": "fresh-admin", "ADMIN_PASSWORD": ""},
+        ):
+            with self.assertLogs(application.app.logger, level="WARNING") as captured:
+                application.init()
+
+        self.assertNotIn(
+            "Generated initial admin password:",
+            "\n".join(captured.output),
+        )
+        with application.database() as connection:
+            account = connection.execute(
+                "SELECT role FROM users WHERE username='fresh-admin'"
+            ).fetchone()
+        self.assertEqual(account["role"], "admin")
+
+    def test_published_item_reads_remain_current_when_hash_index_is_stale(self):
+        self.register()
+        self.login()
+        self.add_item("ITEM001")
+        application.items.delete("ITEM001")
+
+        board = self.client.get("/")
+        detail = self.client.get("/item/ITEM001")
+        self.assertEqual(board.status_code, 200)
+        self.assertIn(b"Blue laptop", board.data)
+        self.assertEqual(detail.status_code, 200)
+        self.assertIn(b"Blue laptop", detail.data)
+
+    def test_matching_reads_reports_from_sqlite_when_local_index_is_stale(self):
+        self.register()
+        self.login()
+        self.add_item("ITEM001", status="Lost")
+        self.add_item("ITEM002", status="Found")
+        application.items.__init__()
+
+        application.match(application.item_by_id("ITEM002"))
+
+        with application.database() as connection:
+            notification_count = connection.execute(
+                "SELECT COUNT(*) FROM notifications"
+            ).fetchone()[0]
+        self.assertEqual(notification_count, 2)
+
+    def test_contact_validation_normalizes_supported_values_and_rejects_invalid_values(self):
+        valid_contacts = {
+            "09171234567": "+639171234567",
+            "+639171234567": "+639171234567",
+            "639171234567": "+639171234567",
+            "  LEONARD.LAB@GMAIL.COM  ": "leonard.lab@gmail.com",
+        }
+        for value, normalized in valid_contacts.items():
+            with self.subTest(contact=value):
+                self.assertEqual(application.normalize_contact(value), normalized)
+
+        invalid_contacts = (
+            "0917123456",
+            "091712345678",
+            "09171234abc",
+            "+12345678901",
+            "student@yahoo.com",
+            "@gmail.com",
+            "student..name@gmail.com",
+            "student name@gmail.com",
+        )
+        for value in invalid_contacts:
+            with self.subTest(contact=value):
+                self.assertIsNone(application.normalize_contact(value))
+
+        rejected = self.register("badcontact", contact="student@yahoo.com")
+        self.assertEqual(rejected.status_code, 200)
+        with application.database() as connection:
+            account = connection.execute(
+                "SELECT id FROM users WHERE username='badcontact'"
+            ).fetchone()
+        self.assertIsNone(account)
+
+        accepted = self.register(
+            "gmailuser",
+            contact="  LEONARD.LAB@GMAIL.COM ",
+        )
+        self.assertEqual(accepted.status_code, 302)
+        with application.database() as connection:
+            contact = connection.execute(
+                "SELECT contact FROM users WHERE username='gmailuser'"
+            ).fetchone()["contact"]
+        self.assertEqual(contact, "leonard.lab@gmail.com")
 
     def test_registration_username_allows_letters_only_and_limits_length(self):
         registration_page = self.client.get("/register")
@@ -442,7 +579,7 @@ class ApplicationTests(unittest.TestCase):
             data={
                 "csrf_token": self.csrf(),
                 "finder_name": "Finder Student",
-                "contact_number": "+1 555 123 4567",
+                "contact_number": "09171234567",
                 "pickup_location": "Library front desk",
             },
         )
@@ -463,7 +600,7 @@ class ApplicationTests(unittest.TestCase):
                 """
             ).fetchone()
         self.assertEqual(handoff["finder_name"], "Finder Student")
-        self.assertEqual(handoff["contact_number"], "+1 555 123 4567")
+        self.assertEqual(handoff["contact_number"], "+639171234567")
         self.assertEqual(handoff["pickup_location"], "Library front desk")
         self.assertIn("New found-item handoff", admin_notification["message"])
 
@@ -479,7 +616,7 @@ class ApplicationTests(unittest.TestCase):
         dashboard = self.client.get("/admin")
         self.assertIn(b"Found-item handoffs", dashboard.data)
         self.assertIn(b"Finder Student", dashboard.data)
-        self.assertIn(b"+1 555 123 4567", dashboard.data)
+        self.assertIn(b"+639171234567", dashboard.data)
         self.assertIn(b"Library front desk", dashboard.data)
         self.assertIn(b"Delete after pickup", dashboard.data)
 
@@ -506,10 +643,12 @@ class ApplicationTests(unittest.TestCase):
         self.assertIn("auth-layout", html)
         self.assertIn('data-password-toggle="password"', html)
         self.assertIn("password-toggle.js", html)
+        self.assertIn("form-submit.js", html)
 
         css = self.client.get("/static/dashboard.css")
         notifications_css = self.client.get("/static/notifications.css")
         script = self.client.get("/static/password-toggle.js")
+        submit_script = self.client.get("/static/form-submit.js")
         self.assertEqual(css.status_code, 200)
         css_content = css.data
         self.assertIn(b".auth-layout", css_content)
@@ -518,15 +657,18 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(script.status_code, 200)
         script_content = script.data
         self.assertIn(b'aria-pressed', script_content)
+        self.assertEqual(submit_script.status_code, 200)
+        self.assertIn(b"aria-busy", submit_script.data)
         css.close()
         notifications_css.close()
         script.close()
+        submit_script.close()
 
         self.register()
         self.login()
         profile = self.client.get("/profile")
         self.assertEqual(profile.status_code, 200)
-        self.assertEqual(profile.get_data(as_text=True).count("data-password-toggle="), 4)
+        self.assertEqual(profile.get_data(as_text=True).count("data-password-toggle="), 5)
 
     def test_registration_accepts_eight_characters_and_rejects_seven(self):
         response = self.register("eightchar", "Strong1A")
@@ -647,6 +789,44 @@ class ApplicationTests(unittest.TestCase):
             ).fetchone()["email"]
         self.assertEqual(email, "new-address@example.edu")
 
+    def test_profile_contact_update_validates_and_normalizes_contact(self):
+        self.register()
+        self.login()
+        profile = self.client.get("/profile")
+        self.assertIn(b"data-contact-validation", profile.data)
+
+        invalid = self.client.post(
+            "/profile",
+            data={
+                "csrf_token": self.csrf(),
+                "action": "update_contact",
+                "contact": "student@outlook.com",
+                "current_password": "StrongPass123",
+            },
+        )
+        self.assertEqual(invalid.status_code, 200)
+        with application.database() as connection:
+            contact = connection.execute(
+                "SELECT contact FROM users WHERE username='student'"
+            ).fetchone()["contact"]
+        self.assertEqual(contact, "+639171234567")
+
+        valid = self.client.post(
+            "/profile",
+            data={
+                "csrf_token": self.csrf(),
+                "action": "update_contact",
+                "contact": "  Student.Name@Gmail.com ",
+                "current_password": "StrongPass123",
+            },
+        )
+        self.assertEqual(valid.status_code, 302)
+        with application.database() as connection:
+            contact = connection.execute(
+                "SELECT contact FROM users WHERE username='student'"
+            ).fetchone()["contact"]
+        self.assertEqual(contact, "student.name@gmail.com")
+
     def test_email_password_recovery_link_is_one_use(self):
         self.register()
         mail_environment = {
@@ -703,6 +883,47 @@ class ApplicationTests(unittest.TestCase):
         self.assertTrue(check_password_hash(account["password"], "RecoveredPass456"))
         self.assertEqual(token_count, 0)
         self.assertEqual(self.client.get(reset_path).status_code, 400)
+
+    def test_forgot_password_preserves_invalid_email_and_shows_field_error(self):
+        recovery_settings = {"public_base": "http://testserver"}
+        with patch.object(
+            application,
+            "password_email_settings",
+            return_value=recovery_settings,
+        ):
+            response = self.client.post(
+                "/forgot-password",
+                data={
+                    "csrf_token": self.csrf(),
+                    "email": "not-an-email",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'value="not-an-email"', response.data)
+        self.assertIn(b"Enter a valid email address.", response.data)
+        self.assertIn(b'aria-invalid="true"', response.data)
+
+    def test_password_recovery_email_errors_do_not_log_recipient(self):
+        self.register()
+        recipient = "student@example.edu"
+        recovery_settings = {"public_base": "http://testserver"}
+        with patch.object(
+            application,
+            "password_email_settings",
+            return_value=recovery_settings,
+        ), patch.object(
+            application,
+            "send_password_reset_email",
+            side_effect=RuntimeError(f"Delivery failed for {recipient}"),
+        ), self.assertLogs(application.app.logger, level="ERROR") as captured:
+            response = self.client.post(
+                "/forgot-password",
+                data={"csrf_token": self.csrf(), "email": recipient},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(recipient, "\n".join(captured.output))
 
     def test_admin_can_issue_student_temporary_password_and_force_change(self):
         self.register()
@@ -921,6 +1142,89 @@ class ApplicationTests(unittest.TestCase):
     def test_post_requires_csrf_token(self):
         response = self.client.post("/register", data={"username": "student", "password": "StrongPass123"})
         self.assertEqual(response.status_code, 400)
+        self.assertIn(b"Check the information you submitted", response.data)
+
+    def test_http_errors_render_safe_pages_and_unsupported_methods_stay_405(self):
+        response = self.client.get("/not-a-real-page")
+        self.assertEqual(response.status_code, 404)
+        self.assertIn(b"The page or item you requested could not be found", response.data)
+        self.assertIn(b'href="/"', response.data)
+
+        response = self.client.put("/login")
+        self.assertEqual(response.status_code, 405)
+        self.assertIn(b"does not support that type of request", response.data)
+
+    def test_missing_admin_item_and_conflict_responses_use_correct_status_pages(self):
+        self.register()
+        self.login()
+        self.add_item("ITEM001")
+        with self.client.session_transaction() as session:
+            student_id = session["uid"]
+
+        with application.database() as connection:
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin'"
+            ).fetchone()["id"]
+            cursor = connection.execute(
+                """
+                INSERT INTO claims(item_id,user_id,message,status)
+                VALUES(?,?,?,'Rejected')
+                """,
+                ("ITEM001", student_id, "Proof request"),
+            )
+            claim_id = cursor.lastrowid
+
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+
+        missing = self.client.get("/edit/DOESNOTEXIST")
+        self.assertEqual(missing.status_code, 404)
+
+        conflict = self.client.post(
+            f"/admin/claim/{claim_id}/clear-orphaned",
+            data={"csrf_token": self.csrf()},
+        )
+        self.assertEqual(conflict.status_code, 409)
+        self.assertIn(b"Request conflict", conflict.data)
+
+        self.register()
+        self.login()
+        response = self.client.get("/admin")
+        self.assertEqual(response.status_code, 403)
+        self.assertIn(b"You do not have permission", response.data)
+
+    def test_oversized_request_uses_friendly_413_page(self):
+        response = self.client.post(
+            "/register",
+            data={
+                "csrf_token": "oversized-request",
+                "unused": "x" * (application.MAX_UPLOAD_BYTES + 1024),
+            },
+        )
+        self.assertEqual(response.status_code, 413)
+        self.assertIn(b"request exceeds the 5 MB upload limit", response.data)
+
+    def test_database_failure_returns_safe_500_and_logs_exception(self):
+        sensitive_detail = "database path must not appear in response"
+        with application.database() as connection:
+            user_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin'"
+            ).fetchone()["id"]
+        with self.client.session_transaction() as session:
+            session["uid"] = user_id
+        with patch.object(
+            application,
+            "conn",
+            side_effect=sqlite3.OperationalError(sensitive_detail),
+        ), patch.dict(application.app.config, {"PROPAGATE_EXCEPTIONS": False}):
+            with self.assertLogs(application.app.logger, level="ERROR") as logs:
+                response = self.client.get("/")
+
+        self.assertEqual(response.status_code, 500)
+        self.assertIn(b"We could not complete your request", response.data)
+        self.assertNotIn(sensitive_detail.encode(), response.data)
+        self.assertNotIn(str(application.DB).encode(), response.data)
+        self.assertIn("OperationalError", "\n".join(logs.output))
 
     def test_item_crud_and_invalid_status_validation(self):
         self.register()
@@ -940,7 +1244,7 @@ class ApplicationTests(unittest.TestCase):
                 "description": "Blue laptop",
                 "location": "Library",
                 "date_reported": "2026-11-28",
-                "contact": "private@example.edu",
+                "contact": "09171234567",
             },
         )
         self.assertEqual(response.status_code, 403)
@@ -968,7 +1272,7 @@ class ApplicationTests(unittest.TestCase):
                 "description": "Blue laptop",
                 "location": "Library",
                 "date_reported": "2026-11-28",
-                "contact": "private@example.edu",
+                "contact": "09171234567",
             },
         )
         self.assertEqual(response.status_code, 200)
@@ -980,11 +1284,11 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertIsNone(application.items.search("ITEM001"))
 
-    def test_item_text_fields_reject_symbols_and_accept_numbers(self):
+    def test_item_text_fields_accept_punctuation_and_reject_invalid_ids(self):
         self.register()
         self.login()
         add_page = self.client.get("/add")
-        self.assertIn(b"data-alphanumeric-text", add_page.data)
+        self.assertIn(b"data-item-text", add_page.data)
         self.assertIn(b"data-alphanumeric-id", add_page.data)
 
         valid_data = {
@@ -997,25 +1301,42 @@ class ApplicationTests(unittest.TestCase):
             "description": "Black case version 2",
             "location": "Building 4 room 12",
             "date_reported": "2026-11-28",
-            "contact": "private@example.edu",
+            "contact": "09171234567",
         }
         added = self.client.post("/add", data=valid_data)
         self.assertEqual(added.status_code, 302)
         self.assertIsNotNone(application.items.search("GOODITEM2"))
 
-        invalid_add_values = (
+        punctuation_values = (
             ("name", "Blue bottle!"),
             ("location", "Building #4"),
-            ("description", "Black case!"),
-            ("item_id", "BAD-ID2"),
+            ("description", "Black case! Owner's label: 2nd floor."),
         )
-        for index, (field, value) in enumerate(invalid_add_values, start=1):
+        for index, (field, value) in enumerate(punctuation_values, start=1):
             data = dict(valid_data)
-            data["item_id"] = f"CHECK{index}"
+            data["item_id"] = f"PUNCTUATED{index}"
             data[field] = value
             response = self.client.post("/add", data=data)
-            self.assertEqual(response.status_code, 200)
-            self.assertIsNone(application.items.search(data["item_id"]))
+            self.assertEqual(response.status_code, 302)
+            self.assertEqual(application.items.search(data["item_id"])[field], value)
+
+        invalid_item_id = dict(valid_data)
+        invalid_item_id["item_id"] = "BAD-ID2"
+        response = self.client.post("/add", data=invalid_item_id)
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(application.items.search("BAD-ID2"))
+
+        invalid_control_data = dict(valid_data)
+        invalid_control_data.update(item_id="BADCONTROL", description="Black\x01case")
+        response = self.client.post("/add", data=invalid_control_data)
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(application.items.search("BADCONTROL"))
+
+        invalid_contact_data = dict(valid_data)
+        invalid_contact_data.update(item_id="BADCONTACT", contact="09171234abc")
+        response = self.client.post("/add", data=invalid_contact_data)
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(application.items.search("BADCONTACT"))
 
         with application.database() as connection:
             admin_id = connection.execute(
@@ -1025,7 +1346,7 @@ class ApplicationTests(unittest.TestCase):
             session["uid"] = admin_id
 
         edit_page = self.client.get("/edit/GOODITEM2")
-        self.assertIn(b"data-alphanumeric-text", edit_page.data)
+        self.assertIn(b"data-item-text", edit_page.data)
         valid_edit_data = {
             "csrf_token": self.csrf(),
             "name": valid_data["name"],
@@ -1036,15 +1357,33 @@ class ApplicationTests(unittest.TestCase):
             "date_reported": valid_data["date_reported"],
             "contact": valid_data["contact"],
         }
-        for field, value in invalid_add_values[:3]:
+        for field, value in punctuation_values:
             data = dict(valid_edit_data)
             data[field] = value
             response = self.client.post("/edit/GOODITEM2", data=data)
-            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.status_code, 302)
             self.assertEqual(
                 application.items.search("GOODITEM2")[field],
-                valid_edit_data[field],
+                value,
             )
+
+        invalid_contact_edit = dict(valid_edit_data)
+        invalid_contact_edit["contact"] = "student@outlook.com"
+        response = self.client.post("/edit/GOODITEM2", data=invalid_contact_edit)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            application.items.search("GOODITEM2")["contact"],
+            "+639171234567",
+        )
+
+        valid_contact_edit = dict(valid_edit_data)
+        valid_contact_edit["contact"] = "  Student.Name@Gmail.com "
+        response = self.client.post("/edit/GOODITEM2", data=valid_contact_edit)
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(
+            application.items.search("GOODITEM2")["contact"],
+            "student.name@gmail.com",
+        )
 
     def test_item_category_choices_and_other_custom_value(self):
         self.register()
@@ -1072,7 +1411,7 @@ class ApplicationTests(unittest.TestCase):
             "description": "Small musical instrument",
             "location": "Music building",
             "date_reported": "2026-11-28",
-            "contact": "private@example.edu",
+            "contact": "09171234567",
         }
         missing_custom_category = self.client.post("/add", data=data)
         self.assertEqual(missing_custom_category.status_code, 200)
@@ -1126,7 +1465,7 @@ class ApplicationTests(unittest.TestCase):
                 "description": "First item for generated ID test",
                 "location": "Library",
                 "date_reported": "2026-11-28",
-                "contact": "private@example.edu",
+                "contact": "09171234567",
             },
             follow_redirects=True,
         )
@@ -1144,7 +1483,7 @@ class ApplicationTests(unittest.TestCase):
                 "description": "Second item for generated ID test",
                 "location": "Library",
                 "date_reported": "2026-11-28",
-                "contact": "private@example.edu",
+                "contact": "09171234567",
             },
             follow_redirects=True,
         )
@@ -1172,7 +1511,7 @@ class ApplicationTests(unittest.TestCase):
                 "description": "Manual ID required test",
                 "location": "Library",
                 "date_reported": "2026-11-28",
-                "contact": "private@example.edu",
+                "contact": "09171234567",
             },
         )
         self.assertEqual(missing_manual_id.status_code, 200)
@@ -1209,7 +1548,7 @@ class ApplicationTests(unittest.TestCase):
             data={
                 "csrf_token": self.csrf(),
                 "finder_name": "Finder Student",
-                "contact_number": "555-234-5678",
+                "contact_number": "09171234567",
                 "pickup_location": "Student Center",
             },
         )
@@ -1236,7 +1575,7 @@ class ApplicationTests(unittest.TestCase):
             data={
                 "csrf_token": self.csrf(),
                 "finder_name": "Owner Student",
-                "contact_number": "555-234-5678",
+                "contact_number": "09171234567",
                 "pickup_location": "Registrar office",
             },
         )
@@ -1397,10 +1736,9 @@ class ApplicationTests(unittest.TestCase):
             self.submit_claim("ITEM001", "It has my campus sticker").status_code,
             302,
         )
-        self.assertEqual(
-            self.submit_claim("ITEM001", "It has my campus sticker").status_code,
-            302,
-        )
+        duplicate = self.submit_claim("ITEM001", "It has my campus sticker")
+        self.assertEqual(duplicate.status_code, 200)
+        self.assertIn(b"You have already submitted a claim", duplicate.data)
 
         with application.database() as connection:
             count = connection.execute(
@@ -1902,7 +2240,7 @@ class ApplicationTests(unittest.TestCase):
                 "description": "Blue laptop with campus sticker",
                 "location": "Library",
                 "date_reported": "2026-11-28",
-                "contact": "private@example.edu",
+                "contact": "09171234567",
                 "remove_photo": "yes",
             },
         )
@@ -1916,6 +2254,21 @@ class ApplicationTests(unittest.TestCase):
         response = self.add_item(photo=(BytesIO(b"not an image"), "fake.png"))
         self.assertEqual(response.status_code, 200)
         self.assertIsNone(application.items.search("ITEM001"))
+
+    def test_failed_image_write_cleans_temporary_upload(self):
+        self.register()
+        self.login()
+        photo = BytesIO()
+        Image.new("RGB", (20, 12), color="navy").save(photo, format="PNG")
+        photo.seek(0)
+
+        with patch.object(application.os, "replace", side_effect=OSError("disk full")):
+            response = self.add_item(photo=(photo, "item.png"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"The image could not be saved", response.data)
+        self.assertIsNone(application.items.search("ITEM001"))
+        self.assertEqual(list(application.UPLOAD_FOLDER.iterdir()), [])
 
     def test_admin_dashboard_includes_photo_review_and_filters(self):
         self.register()

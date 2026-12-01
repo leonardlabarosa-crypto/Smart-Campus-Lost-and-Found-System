@@ -47,7 +47,7 @@
         <div class="claim-sub">{{ r['status'] }} · {{ r['category'] }} · {{ r['location'] }}</div>
         <div class="claim-actions">
           <a class="button btn-secondary" href="{{ url_for('item_detail', iid=r['item_id']) }}">View details</a>
-          <form method="post" action="{{ url_for('review_report', iid=r['item_id'], decision='approve') }}">
+          <form method="post" action="{{ url_for('review_report', iid=r['item_id'], decision='approve') }}" onsubmit="return confirm('Approve and publish this report?')">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <button type="submit">Approve and publish</button>
           </form>
@@ -150,7 +150,7 @@
         {% elif c['status']=='Pending' %}
           <div class="claim-actions">
             {% if c['proof_available'] %}
-              <form class="claim-approval-form" method="post" action="/admin/claim/{{ c['id'] }}/Approved">
+              <form class="claim-approval-form" method="post" action="/admin/claim/{{ c['id'] }}/Approved" onsubmit="return confirm('Approve this claim and close other pending requests for the item?')">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="claim_status" value="{{ claim_filter }}">
                 <div><label for="pickup-location-{{ c['id'] }}">Pickup location if approved</label><input id="pickup-location-{{ c['id'] }}" name="pickup_location" maxlength="200" placeholder="e.g. Campus security desk" required></div>
@@ -159,7 +159,7 @@
             {% else %}
               <p class="claim-warning">Proof is missing on this older request. Reject it and ask the student to resubmit with a proof photo.</p>
             {% endif %}
-            <form class="claim-reject-form" method="post" action="/admin/claim/{{ c['id'] }}/Rejected"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="claim_status" value="{{ claim_filter }}"><button class="btn-secondary" type="submit">Reject</button></form>
+            <form class="claim-reject-form" method="post" action="/admin/claim/{{ c['id'] }}/Rejected" onsubmit="return confirm('Reject this claim request?')"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="claim_status" value="{{ claim_filter }}"><button class="btn-secondary" type="submit">Reject</button></form>
           </div>
         {% elif c['status']=='Rejected' %}
           <div class="claim-actions">
@@ -233,7 +233,7 @@
                     </form>
                   {% endif %}
                   {% if r['moderation_status'] == 'Approved' and r['status'] != 'Claimed' %}
-                    <form method="post" action="{{ url_for('mark_claimed', iid=r['item_id']) }}" style="margin:8px 0 0">
+                    <form method="post" action="{{ url_for('mark_claimed', iid=r['item_id']) }}" style="margin:8px 0 0" onsubmit="return confirm('Mark this item as claimed and close pending claims?')">
                       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                       <button class="btn-secondary" type="submit">Mark as claimed</button>
                     </form>
@@ -277,7 +277,7 @@
             <td><span class="user-avatar">{{ account['username'][:1]|upper }}</span>{{ account['username'] }}{% if account['password_reset_required'] %}<div class="reporter-label">Password change required</div>{% endif %}</td>
             <td>{{ account['email'] or 'Not added' }}</td>
             <td>{{ 'Administrator' if account['role']=='admin' else account['user_type'] }}</td>
-            <td>{% if account['role']=='student' %}<form method="post" action="{{ url_for('admin_reset_student_password', uid=account['id']) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="btn-secondary" type="submit">Issue temporary password</button></form>{% else %}<span class="item-meta">Use email recovery</span>{% endif %}</td>
+            <td>{% if account['role']=='student' %}<form method="post" action="{{ url_for('admin_reset_student_password', uid=account['id']) }}" onsubmit="return confirm('Issue a new temporary password? This replaces the current password.')"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="btn-secondary" type="submit">Issue temporary password</button></form>{% else %}<span class="item-meta">Use email recovery</span>{% endif %}</td>
             <td>
               {% if account['id'] == current_user.id %}
                 <span class="item-meta">Signed-in account</span>

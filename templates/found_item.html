@@ -10,14 +10,17 @@
       <div>
         <label for="finder_name">Your name</label>
         <input id="finder_name" name="finder_name" required maxlength="100" autocomplete="name" value="{{ finder_name|default('') }}">
+        {% if field_errors.get('finder_name') %}<p class="form-hint field-error">{{ field_errors.get('finder_name') }}</p>{% endif %}
       </div>
       <div>
-        <label for="contact_number">Contact number</label>
-        <input id="contact_number" name="contact_number" type="tel" required maxlength="30" autocomplete="tel" placeholder="e.g. +1 555 123 4567" value="{{ contact_number|default('') }}">
+        <label for="contact_number">Contact number or Gmail address</label>
+        <input id="contact_number" name="contact_number" type="text" required maxlength="254" autocomplete="tel" placeholder="09171234567 or student@gmail.com" value="{{ contact_number|default('') }}" data-contact-validation aria-describedby="contact-number-error">
+        <p class="form-hint contact-error" id="contact-number-error" role="alert" aria-live="polite" {% if not field_errors.get('contact_number') %}hidden{% endif %}>{{ field_errors.get('contact_number', '') }}</p>
       </div>
       <div class="form-wide">
         <label for="pickup_location">Where can the administrator pick it up?</label>
         <textarea id="pickup_location" name="pickup_location" required maxlength="200" placeholder="Building, room, or a convenient campus meeting point">{{ pickup_location|default('') }}</textarea>
+        {% if field_errors.get('pickup_location') %}<p class="form-hint field-error">{{ field_errors.get('pickup_location') }}</p>{% endif %}
       </div>
     </div>
     <div class="card-actions">

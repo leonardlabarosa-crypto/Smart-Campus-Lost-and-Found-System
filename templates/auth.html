@@ -18,28 +18,36 @@
     <form class="auth-form" method="post">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <label for="username">Username</label>
-      <input id="username" name="username" required minlength="3" maxlength="50" autocomplete="username" {% if mode=='register' %}pattern="\p{L}+" title="Use letters only; numbers and symbols are not allowed."{% endif %}>
+      <input id="username" name="username" value="{{ username_value|default('') }}" required minlength="3" maxlength="50" autocomplete="username" {% if mode=='register' %}pattern="\p{L}+" title="Use letters only; numbers and symbols are not allowed."{% endif %} {% if field_errors.get('username') %}aria-invalid="true" aria-describedby="username-error"{% endif %}>
+      {% if field_errors.get('username') %}<p class="form-hint field-error" id="username-error">{{ field_errors.get('username') }}</p>{% endif %}
       {% if mode=='register' %}<p class="form-hint">Use 3–50 letters only. Numbers and symbols are not allowed.</p>{% endif %}
 
       {% if mode=='register' %}
       <label for="email">Email address</label>
-      <input id="email" type="email" name="email" required maxlength="254" autocomplete="email">
+      <input id="email" type="email" name="email" value="{{ email_value|default('') }}" required maxlength="254" autocomplete="email" {% if field_errors.get('email') %}aria-invalid="true" aria-describedby="email-error"{% endif %}>
+      {% if field_errors.get('email') %}<p class="form-hint field-error" id="email-error">{{ field_errors.get('email') }}</p>{% endif %}
       <p class="form-hint">Used for password recovery. Use an address you can access.</p>
+      <label for="contact">Contact details</label>
+      <input id="contact" name="contact" type="text" required maxlength="254" autocomplete="tel" placeholder="09171234567 or student@gmail.com" value="{{ contact_value|default('') }}" data-contact-validation aria-describedby="contact-error">
+      <p class="form-hint contact-error" id="contact-error" role="alert" aria-live="polite" {% if not field_errors.get('contact') %}hidden{% endif %}>{{ field_errors.get('contact', '') }}</p>
+      <p class="form-hint">Use a Philippine mobile number or Gmail address. Phone numbers are saved in +639XXXXXXXXX format.</p>
       <label for="user_type">Campus category</label>
       <select id="user_type" name="user_type" required>
-        <option value="" disabled selected>Select your category</option>
-        <option value="Student">Student</option>
-        <option value="Faculty">Faculty</option>
-        <option value="Staff">Staff</option>
+        <option value="" disabled {% if not user_type_value|default('') %}selected{% endif %}>Select your category</option>
+        <option value="Student" {% if user_type_value|default('') == 'Student' %}selected{% endif %}>Student</option>
+        <option value="Faculty" {% if user_type_value|default('') == 'Faculty' %}selected{% endif %}>Faculty</option>
+        <option value="Staff" {% if user_type_value|default('') == 'Staff' %}selected{% endif %}>Staff</option>
       </select>
+      {% if field_errors.get('user_type') %}<p class="form-hint field-error">{{ field_errors.get('user_type') }}</p>{% endif %}
       <p class="form-hint">Faculty and Staff have the same reporting and claiming access as Students.</p>
       {% endif %}
 
       <label for="password">Password{% if mode=='register' %} (8+ characters){% endif %}</label>
       <div class="password-field">
-        <input id="password" type="password" name="password" autocomplete="{{ 'current-password' if mode=='login' else 'new-password' }}" {% if mode=='register' %}minlength="8"{% endif %} required>
+        <input id="password" type="password" name="password" autocomplete="{{ 'current-password' if mode=='login' else 'new-password' }}" {% if mode=='register' %}minlength="8" maxlength="128"{% endif %} {% if field_errors.get('password') %}aria-invalid="true" aria-describedby="password-error"{% endif %} required>
         <button class="password-toggle" type="button" data-password-toggle="password" aria-controls="password" aria-label="Show password" aria-pressed="false">Show</button>
       </div>
+      {% if field_errors.get('password') %}<p class="form-hint field-error" id="password-error">{{ field_errors.get('password') }}</p>{% endif %}
       {% if mode=='register' %}<p class="form-hint">Use at least 8 characters, including an uppercase letter and a number.</p>{% endif %}
       <button class="auth-submit" type="submit">{{ 'Log in' if mode=='login' else 'Create account' }}</button>
     </form>
