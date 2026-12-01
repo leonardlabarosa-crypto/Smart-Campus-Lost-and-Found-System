@@ -40,29 +40,5 @@
     <div class="card-actions"><button type="submit">Save changes</button><a class="button btn-secondary" href="/">Cancel</a></div>
   </form>
 </section>
-<script>
-  (() => {
-    const statusSelect = document.getElementById("status");
-    const dateLabel = document.getElementById("date_reported_label");
-    const categorySelect = document.getElementById("category");
-    const customCategoryField = document.getElementById("custom-category-field");
-    const customCategoryInput = document.getElementById("category_other");
-    if (!statusSelect || !dateLabel || !categorySelect || !customCategoryField || !customCategoryInput) return;
-
-    const updateDateLabel = () => {
-      dateLabel.textContent = statusSelect.value === "Found"
-        ? "Date found"
-        : statusSelect.value === "Lost"
-          ? "Date lost"
-          : "Date lost or found";
-    };
-
-    statusSelect.addEventListener("change", updateDateLabel);
-    categorySelect.addEventListener("change", () => {
-      const needsCustomCategory = categorySelect.value === "Other";
-      customCategoryField.hidden = !needsCustomCategory;
-      customCategoryInput.required = needsCustomCategory;
-    });
-  })();
-</script>
+<script src="{{ url_for('static', filename='report-form.js') }}" defer></script>
 {% endblock %}

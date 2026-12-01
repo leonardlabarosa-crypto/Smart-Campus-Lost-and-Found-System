@@ -438,6 +438,18 @@ def valid_item_id(value):
     )
 
 
+def valid_item_id(value):
+    if not isinstance(value, str):
+        return False
+    value = value.strip()
+    return bool(
+        value
+        and value.upper() not in {"N/A", "NA"}
+        and len(value) <= 30
+        and not any(char.isspace() for char in value)
+    )
+
+
 def generate_item_id():
     while True:
         item_id = f"ITEM-{uuid4().hex[:12].upper()}"

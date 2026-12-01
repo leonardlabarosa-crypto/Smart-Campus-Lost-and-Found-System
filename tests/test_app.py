@@ -969,6 +969,12 @@ class ApplicationTests(unittest.TestCase):
         self.assertIn(b">Other</option>", add_page.data)
         self.assertIn(b'name="item_id_mode"', add_page.data)
         self.assertIn(b'name="item_id"', add_page.data)
+        self.assertIn(b"/static/report-form.js", add_page.data)
+        self.assertIn("script-src 'self'", add_page.headers["Content-Security-Policy"])
+        report_form_script = self.client.get("/static/report-form.js")
+        self.assertEqual(report_form_script.status_code, 200)
+        self.assertIn(b"itemIdInput.required = !automatic", report_form_script.data)
+        report_form_script.close()
 
         data = {
             "csrf_token": self.csrf(),
@@ -1068,6 +1074,23 @@ class ApplicationTests(unittest.TestCase):
                 "SELECT COUNT(DISTINCT item_id) FROM items"
             ).fetchone()[0]
         self.assertEqual(generated_count, 2)
+
+        missing_manual_id = self.client.post(
+            "/add",
+            data={
+                "csrf_token": self.csrf(),
+                "item_id_mode": "manual",
+                "name": "Manual ID test item",
+                "category": "Electronics",
+                "status": "Found",
+                "description": "Manual ID required test",
+                "location": "Library",
+                "date_reported": "2026-11-28",
+                "contact": "private@example.edu",
+            },
+        )
+        self.assertEqual(missing_manual_id.status_code, 200)
+        self.assertIn(b"Item ID is required", missing_manual_id.data)
 
         manual_report = self.add_item(item_id="PERSONAL-ID-42")
         self.assertEqual(manual_report.status_code, 302)
