@@ -7,7 +7,18 @@
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <div class="form-grid">
       <div><label for="name">Item name</label><input id="name" name="name" required maxlength="150" value="{{ r.name }}"></div>
-      <div><label for="category">Category</label><input id="category" name="category" required maxlength="100" value="{{ r.category }}"></div>
+      <div>
+        <label for="category">Category</label>
+        <select id="category" name="category" required>
+          {% for category in category_choices %}
+            <option value="{{ category }}" {% if selected_category == category %}selected{% endif %}>{{ category }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div id="custom-category-field" {% if selected_category != 'Other' %}hidden{% endif %}>
+        <label for="category_other">Specify category</label>
+        <input id="category_other" name="category_other" maxlength="100" {% if selected_category == 'Other' %}required{% endif %} value="{{ custom_category }}">
+      </div>
       <div><label for="status">Report type</label><select id="status" name="status">{% for s in ["Lost","Found","Claimed"] %}<option {% if r.status==s %}selected{% endif %}>{{ s }}</option>{% endfor %}</select></div>
       <div><label for="location">Location</label><input id="location" name="location" required maxlength="200" value="{{ r.location }}"></div>
       <div><label for="date_reported" id="date_reported_label">{{ 'Date found' if r.status == 'Found' else 'Date lost' }}</label><input id="date_reported" type="date" name="date_reported" required value="{{ r.date_reported }}"></div>
@@ -33,7 +44,10 @@
   (() => {
     const statusSelect = document.getElementById("status");
     const dateLabel = document.getElementById("date_reported_label");
-    if (!statusSelect || !dateLabel) return;
+    const categorySelect = document.getElementById("category");
+    const customCategoryField = document.getElementById("custom-category-field");
+    const customCategoryInput = document.getElementById("category_other");
+    if (!statusSelect || !dateLabel || !categorySelect || !customCategoryField || !customCategoryInput) return;
 
     const updateDateLabel = () => {
       dateLabel.textContent = statusSelect.value === "Found"
@@ -44,6 +58,11 @@
     };
 
     statusSelect.addEventListener("change", updateDateLabel);
+    categorySelect.addEventListener("change", () => {
+      const needsCustomCategory = categorySelect.value === "Other";
+      customCategoryField.hidden = !needsCustomCategory;
+      customCategoryInput.required = needsCustomCategory;
+    });
   })();
 </script>
 {% endblock %}

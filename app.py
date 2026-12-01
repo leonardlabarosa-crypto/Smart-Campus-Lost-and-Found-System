@@ -50,6 +50,17 @@ MAX_IMAGE_DIMENSION = 4096
 MAX_IMAGE_PIXELS = 16_000_000
 items = HashTable()
 VALID_STATUSES = {"Lost", "Found", "Claimed"}
+ITEM_CATEGORIES = (
+    "Electronics",
+    "Clothing & Accessories",
+    "Bags & Backpacks",
+    "Books & School Supplies",
+    "Keys & Access Cards",
+    "Personal Items",
+    "Sports & Recreation",
+    "Documents & IDs",
+)
+CATEGORY_CHOICES = (*ITEM_CATEGORIES, "Other")
 login_attempts = defaultdict(list)
 recovery_attempts = defaultdict(list)
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
@@ -1070,6 +1081,11 @@ def add():
         return redirect(url_for("login"))
     if request.method == "POST":
         record = prepare_item(request.form)
+        selected_category = request.form.get("category", "").strip()
+        custom_category = request.form.get("category_other", "").strip()
+        record["category"] = (
+            custom_category if selected_category == "Other" else selected_category
+        )
         text_keys = (
             "item_id",
             "name",
@@ -1080,7 +1096,13 @@ def add():
             "date_reported",
             "contact",
         )
-        if not valid_text_fields(record, text_keys):
+        if selected_category not in CATEGORY_CHOICES:
+            flash("Choose a valid item category.", "error")
+        elif selected_category == "Other" and not custom_category:
+            flash("Specify the item category when choosing Other.", "error")
+        elif selected_category == "Other" and len(custom_category) > 100:
+            flash("The specified category is too long.", "error")
+        elif not valid_text_fields(record, text_keys):
             flash("Complete all fields.", "error")
         elif not valid_item_id(record["item_id"]):
             flash("Item ID is required and cannot be N/A.", "error")
@@ -1097,7 +1119,12 @@ def add():
                 record["image_path"] = save_item_image(request.files.get("photo"))
             except ValueError as error:
                 flash(str(error), "error")
-                return render_template("add.html")
+                return render_template(
+                    "add.html",
+                    category_choices=CATEGORY_CHOICES,
+                    selected_category=selected_category,
+                    custom_category=custom_category,
+                )
             moderation_status = (
                 "Approved" if current_user["role"] == "admin" else "Pending"
             )
@@ -1135,7 +1162,12 @@ def add():
                 remove_item_image(record["image_path"])
                 if item_id_exists(record["item_id"]):
                     flash("Item ID already exists.", "error")
-                    return render_template("add.html")
+                    return render_template(
+                        "add.html",
+                        category_choices=CATEGORY_CHOICES,
+                        selected_category=selected_category,
+                        custom_category=custom_category,
+                    )
                 raise
             except Exception:
                 remove_item_image(record["image_path"])
@@ -1150,7 +1182,20 @@ def add():
                     "success",
                 )
             return redirect(url_for("index"))
-    return render_template("add.html")
+    return render_template(
+        "add.html",
+        category_choices=CATEGORY_CHOICES,
+        selected_category=(
+            request.form.get("category", "").strip()
+            if request.method == "POST"
+            else ""
+        ),
+        custom_category=(
+            request.form.get("category_other", "").strip()
+            if request.method == "POST"
+            else ""
+        ),
+    )
 
 
 @app.route("/edit/<iid>", methods=["GET", "POST"])
@@ -1164,11 +1209,27 @@ def edit(iid):
     if not record:
         flash("Record not found.", "error")
         return redirect(url_for("index"))
+    selected_category = (
+        record["category"]
+        if record["category"] in ITEM_CATEGORIES
+        else "Other"
+    )
+    custom_category = (
+        record["category"]
+        if selected_category == "Other"
+        else ""
+    )
     if request.method == "POST":
         candidate = dict(record)
+        selected_category = request.form.get("category", "").strip()
+        custom_category = request.form.get("category_other", "").strip()
+        candidate["category"] = (
+            custom_category
+            if selected_category == "Other"
+            else selected_category
+        )
         for key in (
             "name",
-            "category",
             "status",
             "description",
             "location",
@@ -1176,7 +1237,13 @@ def edit(iid):
             "contact",
         ):
             candidate[key] = request.form.get(key, "").strip()
-        if not valid_text_fields(
+        if selected_category not in CATEGORY_CHOICES:
+            flash("Choose a valid item category.", "error")
+        elif selected_category == "Other" and not custom_category:
+            flash("Specify the item category when choosing Other.", "error")
+        elif selected_category == "Other" and len(custom_category) > 100:
+            flash("The specified category is too long.", "error")
+        elif not valid_text_fields(
             candidate,
             ("name", "category", "status", "description", "location", "date_reported", "contact"),
         ):
@@ -1194,7 +1261,13 @@ def edit(iid):
                 uploaded_path = save_item_image(request.files.get("photo"))
             except ValueError as error:
                 flash(str(error), "error")
-                return render_template("edit.html", r=record)
+                return render_template(
+                    "edit.html",
+                    r=record,
+                    category_choices=CATEGORY_CHOICES,
+                    selected_category=selected_category,
+                    custom_category=custom_category,
+                )
             candidate["image_path"] = (
                 uploaded_path
                 if uploaded_path
@@ -1209,7 +1282,13 @@ def edit(iid):
                 remove_item_image(old_image_path)
             flash("Item updated.", "success")
             return redirect(url_for("index"))
-    return render_template("edit.html", r=record)
+    return render_template(
+        "edit.html",
+        r=record,
+        category_choices=CATEGORY_CHOICES,
+        selected_category=selected_category,
+        custom_category=custom_category,
+    )
 
 
 @app.route("/delete/<iid>", methods=["POST"])

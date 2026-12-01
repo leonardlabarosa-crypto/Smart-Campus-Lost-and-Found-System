@@ -949,6 +949,62 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertIsNone(application.items.search("ITEM001"))
 
+    def test_item_category_choices_and_other_custom_value(self):
+        self.register()
+        self.login()
+        add_page = self.client.get("/add")
+        self.assertIn(b'<select id="category" name="category" required>', add_page.data)
+        self.assertIn(b">Electronics</option>", add_page.data)
+        self.assertIn(b">Other</option>", add_page.data)
+
+        data = {
+            "csrf_token": self.csrf(),
+            "item_id": "CUSTOM01",
+            "name": "Student instrument",
+            "category": "Other",
+            "category_other": "",
+            "status": "Found",
+            "description": "Small musical instrument",
+            "location": "Music building",
+            "date_reported": "2026-11-28",
+            "contact": "private@example.edu",
+        }
+        missing_custom_category = self.client.post("/add", data=data)
+        self.assertEqual(missing_custom_category.status_code, 200)
+        self.assertIn(b"Specify the item category", missing_custom_category.data)
+        self.assertIsNone(application.items.search("CUSTOM01"))
+
+        data["category_other"] = "Musical instruments"
+        added = self.client.post("/add", data=data)
+        self.assertEqual(added.status_code, 302)
+        self.assertEqual(
+            application.items.search("CUSTOM01")["category"],
+            "Musical instruments",
+        )
+
+        with application.database() as connection:
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin'"
+            ).fetchone()["id"]
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+        edit_page = self.client.get("/edit/CUSTOM01")
+        self.assertIn(b'value="Musical instruments"', edit_page.data)
+
+        data.update(
+            {
+                "csrf_token": self.csrf(),
+                "category": "Electronics",
+                "category_other": "",
+            }
+        )
+        updated = self.client.post("/edit/CUSTOM01", data=data)
+        self.assertEqual(updated.status_code, 302)
+        self.assertEqual(
+            application.items.search("CUSTOM01")["category"],
+            "Electronics",
+        )
+
     def test_item_id_is_required_unique_and_not_na(self):
         self.register()
         self.login()
