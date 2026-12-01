@@ -35,7 +35,7 @@ class ApplicationTests(unittest.TestCase):
 
     def register(
         self,
-        username="student1",
+        username="student",
         password="StrongPass123",
         email=None,
         user_type="Student",
@@ -52,7 +52,7 @@ class ApplicationTests(unittest.TestCase):
             },
         )
 
-    def login(self, username="student1", password="StrongPass123"):
+    def login(self, username="student", password="StrongPass123"):
         return self.client.post(
             "/login",
             data={
@@ -133,12 +133,32 @@ class ApplicationTests(unittest.TestCase):
         response = self.client.get("/admin")
         self.assertEqual(response.status_code, 403)
 
+    def test_registration_username_allows_letters_only_and_limits_length(self):
+        registration_page = self.client.get("/register")
+        self.assertIn(b'pattern="\\p{L}+"', registration_page.data)
+        self.assertIn(b"Use 3\xe2\x80\x9350 letters only.", registration_page.data)
+
+        for username in ("student1", "student!", "student_name", "student name"):
+            response = self.register(username)
+            self.assertEqual(response.status_code, 200)
+            with application.database() as connection:
+                account = connection.execute(
+                    "SELECT id FROM users WHERE username=?",
+                    (username,),
+                ).fetchone()
+            self.assertIsNone(account)
+
+        self.assertEqual(self.register("Ab").status_code, 200)
+        self.assertEqual(self.register("Abc").status_code, 302)
+        self.assertEqual(self.register("A" * 50).status_code, 302)
+        self.assertEqual(self.register("A" * 51).status_code, 200)
+
     def test_notifications_filter_read_and_clear_are_account_scoped(self):
         self.register()
         self.login()
         with application.database() as connection:
             student_id = connection.execute(
-                "SELECT id FROM users WHERE username='student1'"
+                "SELECT id FROM users WHERE username='student'"
             ).fetchone()["id"]
             admin_id = connection.execute(
                 "SELECT id FROM users WHERE role='admin'"
@@ -595,7 +615,7 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 302)
         with application.database() as connection:
             student_hash = connection.execute(
-                "SELECT password FROM users WHERE username='student1'"
+                "SELECT password FROM users WHERE username='student'"
             ).fetchone()["password"]
             admin_id = connection.execute(
                 "SELECT id FROM users WHERE role='admin'"
@@ -623,7 +643,7 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 302)
         with application.database() as connection:
             email = connection.execute(
-                "SELECT email FROM users WHERE username='student1'"
+                "SELECT email FROM users WHERE username='student'"
             ).fetchone()["email"]
         self.assertEqual(email, "new-address@example.edu")
 
@@ -645,7 +665,7 @@ class ApplicationTests(unittest.TestCase):
                 "/forgot-password",
                 data={
                     "csrf_token": self.csrf(),
-                    "email": "student1@example.edu",
+                    "email": "student@example.edu",
                 },
             )
             self.assertEqual(response.status_code, 200)
@@ -675,7 +695,7 @@ class ApplicationTests(unittest.TestCase):
 
         with application.database() as connection:
             account = connection.execute(
-                "SELECT password FROM users WHERE username='student1'"
+                "SELECT password FROM users WHERE username='student'"
             ).fetchone()
             token_count = connection.execute(
                 "SELECT COUNT(*) FROM password_reset_tokens"
@@ -691,14 +711,14 @@ class ApplicationTests(unittest.TestCase):
                 "SELECT id FROM users WHERE role='admin'"
             ).fetchone()["id"]
             student_id = connection.execute(
-                "SELECT id FROM users WHERE username='student1'"
+                "SELECT id FROM users WHERE username='student'"
             ).fetchone()["id"]
         with self.client.session_transaction() as session:
             session["uid"] = admin_id
             session["csrf_token"] = "admin-reset-token"
 
         dashboard = self.client.get("/admin")
-        self.assertIn(b"student1@example.edu", dashboard.data)
+        self.assertIn(b"student@example.edu", dashboard.data)
         self.assertIn(b"Issue temporary password", dashboard.data)
         response = self.client.post(
             f"/admin/user/{student_id}/reset-password",
@@ -709,7 +729,7 @@ class ApplicationTests(unittest.TestCase):
         self.assertNotIn("#", response.location)
         dashboard = self.client.get("/admin")
         temporary_password_match = re.search(
-            rb"Temporary password for student1: ([A-Za-z0-9_-]+)\.",
+            rb"Temporary password for student: ([A-Za-z0-9_-]+)\.",
             dashboard.data,
         )
         self.assertIsNotNone(temporary_password_match)
@@ -728,7 +748,7 @@ class ApplicationTests(unittest.TestCase):
             "/login",
             data={
                 "csrf_token": csrf_token,
-                "username": "student1",
+                "username": "student",
                 "password": temporary_password,
             },
         )
@@ -899,7 +919,7 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 403)
 
     def test_post_requires_csrf_token(self):
-        response = self.client.post("/register", data={"username": "student1", "password": "StrongPass123"})
+        response = self.client.post("/register", data={"username": "student", "password": "StrongPass123"})
         self.assertEqual(response.status_code, 400)
 
     def test_item_crud_and_invalid_status_validation(self):
@@ -1703,7 +1723,7 @@ class ApplicationTests(unittest.TestCase):
             self.login()
             with application.database() as connection:
                 student_id = connection.execute(
-                    "SELECT id FROM users WHERE username='student1'"
+                    "SELECT id FROM users WHERE username='student'"
                 ).fetchone()["id"]
                 admin_id = connection.execute(
                     "SELECT id FROM users WHERE role='admin'"

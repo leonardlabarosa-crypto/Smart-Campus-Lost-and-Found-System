@@ -767,6 +767,11 @@ def register():
         password = request.form.get("password", "")
         if len(name) < 3 or len(name) > 50:
             flash("Username must be between 3 and 50 characters.", "error")
+        elif not name.isalpha():
+            flash(
+                "Username can contain letters only; numbers and symbols are not allowed.",
+                "error",
+            )
         elif not valid_email(email):
             flash("Enter a valid email address.", "error")
         elif user_type not in VALID_USER_TYPES:

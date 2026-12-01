@@ -18,7 +18,8 @@
     <form class="auth-form" method="post">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <label for="username">Username</label>
-      <input id="username" name="username" required minlength="3" maxlength="50" autocomplete="username">
+      <input id="username" name="username" required minlength="3" maxlength="50" autocomplete="username" {% if mode=='register' %}pattern="\p{L}+" title="Use letters only; numbers and symbols are not allowed."{% endif %}>
+      {% if mode=='register' %}<p class="form-hint">Use 3–50 letters only. Numbers and symbols are not allowed.</p>{% endif %}
 
       {% if mode=='register' %}
       <label for="email">Email address</label>
