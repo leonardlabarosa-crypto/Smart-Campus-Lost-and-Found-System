@@ -1,6 +1,41 @@
 "use strict";
 
 (() => {
+  const alphanumericTextPattern = /^[\p{L}\p{N}\s]+$/u;
+  document.querySelectorAll("[data-alphanumeric-text]").forEach((field) => {
+    const validate = () => {
+      const value = field.value;
+      const isValid = !value || (
+        value.trim().length > 0 && alphanumericTextPattern.test(value)
+      );
+      field.setCustomValidity(
+        isValid ? "" : "Use letters, numbers, and spaces only."
+      );
+    };
+
+    field.addEventListener("input", validate);
+    validate();
+  });
+
+  const manualItemIdInput = document.querySelector("[data-alphanumeric-id]");
+  if (manualItemIdInput) {
+    const itemIdPattern = /^[\p{L}\p{N}]+$/u;
+    const validateItemId = () => {
+      const value = manualItemIdInput.value.trim();
+      const isValid = !value || (
+        itemIdPattern.test(value) && !["N/A", "NA"].includes(value.toUpperCase())
+      );
+      manualItemIdInput.setCustomValidity(
+        isValid
+          ? ""
+          : "Use letters and numbers only, with no spaces; N/A is not allowed."
+      );
+    };
+
+    manualItemIdInput.addEventListener("input", validateItemId);
+    validateItemId();
+  }
+
   const statusSelect = document.getElementById("status");
   const dateLabel = document.getElementById("date_reported_label");
   if (statusSelect && dateLabel) {

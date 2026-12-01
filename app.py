@@ -434,25 +434,19 @@ def valid_item_id(value):
         value
         and value.upper() not in {"N/A", "NA"}
         and len(value) <= 30
-        and not any(char.isspace() for char in value)
+        and value.isalnum()
     )
 
 
-def valid_item_id(value):
-    if not isinstance(value, str):
-        return False
-    value = value.strip()
-    return bool(
-        value
-        and value.upper() not in {"N/A", "NA"}
-        and len(value) <= 30
-        and not any(char.isspace() for char in value)
+def valid_item_text(value):
+    return isinstance(value, str) and all(
+        char.isalnum() or char.isspace() for char in value
     )
 
 
 def generate_item_id():
     while True:
-        item_id = f"ITEM-{uuid4().hex[:12].upper()}"
+        item_id = f"ITEM{uuid4().hex[:12].upper()}"
         if not item_id_exists(item_id):
             return item_id
 
@@ -1122,7 +1116,11 @@ def add():
         if id_mode not in {"manual", "automatic"}:
             flash("Choose whether to enter your own ID or generate one.", "error")
         elif id_mode == "manual" and not valid_item_id(record["item_id"]):
-            flash("Item ID is required, must be unique, and cannot be N/A.", "error")
+            flash(
+                "Item ID is required, must use letters and numbers only with no spaces, "
+                "and cannot be N/A.",
+                "error",
+            )
         elif selected_category not in CATEGORY_CHOICES:
             flash("Choose a valid item category.", "error")
         elif selected_category == "Other" and not custom_category:
@@ -1131,12 +1129,25 @@ def add():
             flash("The specified category is too long.", "error")
         elif not valid_text_fields(record, text_keys):
             flash("Complete all fields.", "error")
+        elif not all(
+            valid_item_text(record[key])
+            for key in ("name", "description", "location")
+        ):
+            flash(
+                "Item name, description, and location may contain letters, numbers, "
+                "and spaces only.",
+                "error",
+            )
         elif record["status"] not in VALID_STATUSES:
             flash("Invalid item status.", "error")
         elif not valid_date(record["date_reported"]):
             flash("Date lost or found must use YYYY-MM-DD format.", "error")
-        elif len(record["name"]) > 150 or len(record["description"]) > 2000:
-            flash("Item name or description is too long.", "error")
+        elif (
+            len(record["name"]) > 150
+            or len(record["location"]) > 200
+            or len(record["description"]) > 2000
+        ):
+            flash("Item name, location, or description is too long.", "error")
         elif id_mode == "manual" and item_id_exists(record["item_id"]):
             flash("Item ID already exists.", "error")
         else:
@@ -1297,12 +1308,25 @@ def edit(iid):
             ("name", "category", "status", "description", "location", "date_reported", "contact"),
         ):
             flash("Complete all fields.", "error")
+        elif not all(
+            valid_item_text(candidate[key])
+            for key in ("name", "description", "location")
+        ):
+            flash(
+                "Item name, description, and location may contain letters, numbers, "
+                "and spaces only.",
+                "error",
+            )
         elif candidate["status"] not in VALID_STATUSES:
             flash("Invalid item status.", "error")
         elif not valid_date(candidate["date_reported"]):
             flash("Date lost or found must use YYYY-MM-DD format.", "error")
-        elif len(candidate["description"]) > 2000:
-            flash("Description is too long.", "error")
+        elif (
+            len(candidate["name"]) > 150
+            or len(candidate["location"]) > 200
+            or len(candidate["description"]) > 2000
+        ):
+            flash("Item name, location, or description is too long.", "error")
         else:
             old_image_path = record.get("image_path")
             remove_photo = request.form.get("remove_photo") == "yes"

@@ -407,26 +407,26 @@ class ApplicationTests(unittest.TestCase):
     def test_student_can_open_report_without_photo_and_mark_it_found(self):
         self.register("owner", "OwnerPass123")
         self.login("owner", "OwnerPass123")
-        self.add_item(item_id="NO-PHOTO", status="Lost")
+        self.add_item(item_id="NOPHOTO", status="Lost")
 
         board = self.client.get("/")
-        self.assertIn(b"/item/NO-PHOTO", board.data)
+        self.assertIn(b"/item/NOPHOTO", board.data)
         self.assertIn(b"No photo available", board.data)
 
-        detail = self.client.get("/item/NO-PHOTO")
+        detail = self.client.get("/item/NOPHOTO")
         self.assertEqual(detail.status_code, 200)
         self.assertIn(b"No photo was added to this report.", detail.data)
-        self.assertIn(b'href="/item/NO-PHOTO/found"', detail.data)
+        self.assertIn(b'href="/item/NOPHOTO/found"', detail.data)
         self.assertNotIn(b"<img", detail.data)
 
-        handoff_form = self.client.get("/item/NO-PHOTO/found")
+        handoff_form = self.client.get("/item/NOPHOTO/found")
         self.assertEqual(handoff_form.status_code, 200)
         self.assertIn(b'name="finder_name"', handoff_form.data)
         self.assertIn(b'name="contact_number"', handoff_form.data)
         self.assertIn(b'name="pickup_location"', handoff_form.data)
 
         invalid_handoff = self.client.post(
-            "/item/NO-PHOTO/found",
+            "/item/NOPHOTO/found",
             data={
                 "csrf_token": self.csrf(),
                 "finder_name": "Finder Student",
@@ -435,10 +435,10 @@ class ApplicationTests(unittest.TestCase):
             },
         )
         self.assertEqual(invalid_handoff.status_code, 200)
-        self.assertEqual(application.items.search("NO-PHOTO")["status"], "Lost")
+        self.assertEqual(application.items.search("NOPHOTO")["status"], "Lost")
 
         response = self.client.post(
-            "/item/NO-PHOTO/found",
+            "/item/NOPHOTO/found",
             data={
                 "csrf_token": self.csrf(),
                 "finder_name": "Finder Student",
@@ -447,19 +447,19 @@ class ApplicationTests(unittest.TestCase):
             },
         )
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(application.items.search("NO-PHOTO")["status"], "Found")
+        self.assertEqual(application.items.search("NOPHOTO")["status"], "Found")
         with application.database() as connection:
             handoff = connection.execute(
                 """
                 SELECT finder_name,contact_number,pickup_location
-                FROM found_reports WHERE item_id='NO-PHOTO'
+                FROM found_reports WHERE item_id='NOPHOTO'
                 """
             ).fetchone()
             admin_notification = connection.execute(
                 """
                 SELECT message FROM notifications
                 WHERE user_id=(SELECT id FROM users WHERE role='admin')
-                  AND item_id='NO-PHOTO'
+                  AND item_id='NOPHOTO'
                 """
             ).fetchone()
         self.assertEqual(handoff["finder_name"], "Finder Student")
@@ -484,7 +484,7 @@ class ApplicationTests(unittest.TestCase):
         self.assertIn(b"Delete after pickup", dashboard.data)
 
         deletion = self.client.post(
-            "/delete/NO-PHOTO",
+            "/delete/NOPHOTO",
             data={
                 "csrf_token": self.csrf(),
                 "return_to": "found-handoffs",
@@ -492,10 +492,10 @@ class ApplicationTests(unittest.TestCase):
         )
         self.assertEqual(deletion.status_code, 302)
         self.assertTrue(deletion.location.endswith("#found-handoffs"))
-        self.assertIsNone(application.items.search("NO-PHOTO"))
+        self.assertIsNone(application.items.search("NOPHOTO"))
         with application.database() as connection:
             remaining_handoff = connection.execute(
-                "SELECT 1 FROM found_reports WHERE item_id='NO-PHOTO'"
+                "SELECT 1 FROM found_reports WHERE item_id='NOPHOTO'"
             ).fetchone()
         self.assertIsNone(remaining_handoff)
 
@@ -980,6 +980,72 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertIsNone(application.items.search("ITEM001"))
 
+    def test_item_text_fields_reject_symbols_and_accept_numbers(self):
+        self.register()
+        self.login()
+        add_page = self.client.get("/add")
+        self.assertIn(b"data-alphanumeric-text", add_page.data)
+        self.assertIn(b"data-alphanumeric-id", add_page.data)
+
+        valid_data = {
+            "csrf_token": self.csrf(),
+            "item_id_mode": "manual",
+            "item_id": "GOODITEM2",
+            "name": "Blue bottle 2",
+            "category": "Electronics",
+            "status": "Found",
+            "description": "Black case version 2",
+            "location": "Building 4 room 12",
+            "date_reported": "2026-11-28",
+            "contact": "private@example.edu",
+        }
+        added = self.client.post("/add", data=valid_data)
+        self.assertEqual(added.status_code, 302)
+        self.assertIsNotNone(application.items.search("GOODITEM2"))
+
+        invalid_add_values = (
+            ("name", "Blue bottle!"),
+            ("location", "Building #4"),
+            ("description", "Black case!"),
+            ("item_id", "BAD-ID2"),
+        )
+        for index, (field, value) in enumerate(invalid_add_values, start=1):
+            data = dict(valid_data)
+            data["item_id"] = f"CHECK{index}"
+            data[field] = value
+            response = self.client.post("/add", data=data)
+            self.assertEqual(response.status_code, 200)
+            self.assertIsNone(application.items.search(data["item_id"]))
+
+        with application.database() as connection:
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin'"
+            ).fetchone()["id"]
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+
+        edit_page = self.client.get("/edit/GOODITEM2")
+        self.assertIn(b"data-alphanumeric-text", edit_page.data)
+        valid_edit_data = {
+            "csrf_token": self.csrf(),
+            "name": valid_data["name"],
+            "category": valid_data["category"],
+            "status": valid_data["status"],
+            "description": valid_data["description"],
+            "location": valid_data["location"],
+            "date_reported": valid_data["date_reported"],
+            "contact": valid_data["contact"],
+        }
+        for field, value in invalid_add_values[:3]:
+            data = dict(valid_edit_data)
+            data[field] = value
+            response = self.client.post("/edit/GOODITEM2", data=data)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(
+                application.items.search("GOODITEM2")[field],
+                valid_edit_data[field],
+            )
+
     def test_item_category_choices_and_other_custom_value(self):
         self.register()
         self.login()
@@ -1084,8 +1150,8 @@ class ApplicationTests(unittest.TestCase):
         )
         self.assertEqual(second.status_code, 200)
         second_id = self.latest_item_id()
-        self.assertRegex(first_id, r"^ITEM-[A-F0-9]{12}$")
-        self.assertRegex(second_id, r"^ITEM-[A-F0-9]{12}$")
+        self.assertRegex(first_id, r"^ITEM[A-F0-9]{12}$")
+        self.assertRegex(second_id, r"^ITEM[A-F0-9]{12}$")
         self.assertNotEqual(first_id, second_id)
         self.assertIn(first_id.encode(), first.data)
         self.assertIn(second_id.encode(), second.data)
@@ -1112,10 +1178,10 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(missing_manual_id.status_code, 200)
         self.assertIn(b"Item ID is required", missing_manual_id.data)
 
-        manual_report = self.add_item(item_id="PERSONAL-ID-42")
+        manual_report = self.add_item(item_id="PERSONALID42")
         self.assertEqual(manual_report.status_code, 302)
-        self.assertIsNotNone(application.items.search("PERSONAL-ID-42"))
-        duplicate = self.add_item(item_id="PERSONAL-ID-42")
+        self.assertIsNotNone(application.items.search("PERSONALID42"))
+        duplicate = self.add_item(item_id="PERSONALID42")
         self.assertEqual(duplicate.status_code, 200)
         self.assertIn(b"Item ID already exists.", duplicate.data)
 

@@ -4,10 +4,11 @@
   <div class="dashboard-kicker">Campus item board</div>
   <h1>Report an item</h1>
   <p>Add a photo if you have one. It can help someone recognize the item more quickly.</p>
+  <p class="form-hint">Item names, locations, and descriptions may use letters, numbers, and spaces only. Manual item IDs may use letters and numbers only.</p>
   <form method="post" enctype="multipart/form-data">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <div class="form-grid">
-      <div><label for="name">Item name</label><input id="name" name="name" required maxlength="150" placeholder="e.g. Blue water bottle"></div>
+      <div><label for="name">Item name</label><input id="name" name="name" required maxlength="150" data-alphanumeric-text title="Use letters, numbers, and spaces only." placeholder="Blue water bottle"></div>
       <div>
         <label for="category">Category</label>
         <select id="category" name="category" required>
@@ -23,7 +24,7 @@
       </div>
       <div class="form-stack">
         <div><label for="status">Report type</label><select id="status" name="status"><option>Lost</option><option>Found</option></select></div>
-        <div><label for="location">Location</label><input id="location" name="location" required maxlength="200"></div>
+        <div><label for="location">Location</label><input id="location" name="location" required maxlength="200" data-alphanumeric-text title="Use letters, numbers, and spaces only."></div>
       </div>
       <div>
         <label for="item_id_mode">Item ID</label>
@@ -33,15 +34,15 @@
         </select>
         <div id="manual-item-id-field" {% if id_mode == 'automatic' %}hidden{% endif %}>
           <label for="item_id">Your item ID</label>
-          <input id="item_id" name="item_id" maxlength="30" placeholder="e.g. ITEM-104" value="{{ item_id_value }}" {% if id_mode != 'automatic' %}required{% endif %} aria-describedby="item-id-hint">
-          <p class="form-hint" id="item-id-hint">Must be unique, up to 30 characters. N/A and spaces are not allowed.</p>
+          <input id="item_id" name="item_id" maxlength="30" placeholder="ITEM104" value="{{ item_id_value }}" {% if id_mode != 'automatic' %}required{% endif %} data-alphanumeric-id title="Use letters and numbers only, with no spaces." aria-describedby="item-id-hint">
+          <p class="form-hint" id="item-id-hint">Must be unique, up to 30 letters or numbers. N/A and spaces are not allowed.</p>
         </div>
         <div id="automatic-item-id-hint" {% if id_mode != 'automatic' %}hidden{% endif %}>
           <p class="form-hint">A unique ID will be created when you submit.</p>
         </div>
       </div>
       <div><label for="date_reported" id="date_reported_label">Date lost or found</label><input id="date_reported" type="date" name="date_reported" required></div>
-      <div class="form-wide"><label for="description">Description</label><textarea id="description" name="description" required maxlength="2000" placeholder="Describe the item and where it was last seen"></textarea></div>
+      <div class="form-wide"><label for="description">Description</label><textarea id="description" name="description" required maxlength="2000" data-alphanumeric-text title="Use letters, numbers, and spaces only." placeholder="Describe the item and where it was last seen"></textarea></div>
       <div class="form-wide"><label for="contact">Contact details</label><input id="contact" name="contact" required maxlength="200" placeholder="Email or phone for follow-up"></div>
       <div class="form-wide">
         <label for="photo">Item photo <span class="item-meta">(optional)</span></label>
