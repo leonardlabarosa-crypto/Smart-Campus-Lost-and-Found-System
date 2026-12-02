@@ -18,6 +18,39 @@
     <article class="stat-card"><span class="stat-label">My claims</span><strong class="stat-value">{{ dashboard.my_claims }}</strong><div class="stat-note">Claim requests submitted</div></article>
   </section>
 
+  <section class="dashboard-main match-dashboard" id="possible-matches" aria-labelledby="dashboard-matches-heading">
+    <div class="dash-heading">
+      <div>
+        <h2 id="dashboard-matches-heading">Possible lost-and-found matches</h2>
+        <p>Suggestions are based on item name, category, description, location, and date.</p>
+      </div>
+      <span class="status">{{ dashboard_matches|length }} suggestion{{ '' if dashboard_matches|length == 1 else 's' }}</span>
+    </div>
+    {% if dashboard_matches %}
+      <div class="possible-match-list">
+        {% for suggestion in dashboard_matches %}
+          <article class="possible-match-card">
+            <p class="possible-match-source">Possible match for <a href="{{ url_for('item_detail', iid=suggestion.source_item_id) }}">{{ suggestion.source_item_name }}</a></p>
+            <div class="possible-match-heading">
+              <div>
+                <h3><a href="{{ url_for('item_detail', iid=suggestion.item_id) }}">{{ suggestion.name }}</a></h3>
+                <span class="item-meta">{{ suggestion.item_id }} · {{ suggestion.category }}</span>
+              </div>
+              <span class="status {{ suggestion.status|lower }}">{{ suggestion.status }}</span>
+            </div>
+            <p class="possible-match-meta">{{ suggestion.location }} · {{ suggestion.date_reported }}</p>
+            <p class="possible-match-meta">Match score: {{ suggestion.match_score }}/10</p>
+            <p class="possible-match-reasons"><strong>Matching details:</strong> {{ suggestion.match_reasons|join(', ') }}</p>
+          </article>
+        {% endfor %}
+      </div>
+    {% elif dashboard_match_source_count %}
+      <div class="empty">No likely matches yet. Suggestions appear when another approved report has the opposite Lost/Found status and similar details.</div>
+    {% else %}
+      <div class="empty">Your approved Lost and Found reports will be checked for possible matches. Create a report to get started.</div>
+    {% endif %}
+  </section>
+
   <div class="dashboard-layout student-layout">
     <section class="dashboard-main" id="directory">
       <div class="dash-heading">
@@ -31,6 +64,7 @@
       <a class="quick-link" href="/add"><span class="quick-icon">＋</span><span><strong>Report an item</strong><small>Lost something or found one?</small></span></a>
       <a class="quick-link" href="#directory"><span class="quick-icon">✓</span><span><strong>Claim a found item</strong><small>Open a Found report to submit proof</small></span></a>
       <a class="quick-link" href="/notifications"><span class="quick-icon">◎</span><span><strong>Notifications</strong><small>{{ unread_count }} unread update{{ '' if unread_count == 1 else 's' }}</small></span></a>
+      <a class="quick-link" href="#possible-matches"><span class="quick-icon">↔</span><span><strong>Possible matches</strong><small>{{ dashboard_matches|length }} suggestion{{ '' if dashboard_matches|length == 1 else 's' }}</small></span></a>
       <a class="quick-link" href="#directory"><span class="quick-icon">⌕</span><span><strong>Browse reports</strong><small>Search the campus item board</small></span></a>
       <div class="dash-section" style="padding:15px;margin-top:18px;background:#f7fbff">
         <strong style="color:var(--navy)">A quick reminder</strong>
@@ -45,7 +79,24 @@
     <p>Report misplaced belongings, browse found items, and help reunite campus essentials with the people who need them.</p>
     <div class="hero-actions"><a href="/add">＋ Report an item</a><a class="secondary" href="#directory">Browse items ↓</a></div>
   </section>
-  <form class="searchbar" action="/search"><input name="q" value="{{ query|default('') }}" placeholder="Search by item, category, or location…" aria-label="Search items"><button type="submit">Search</button></form>
+  <form class="searchbar searchbar-filtered" action="/search">
+    <div class="searchbar-primary"><label class="visually-hidden" for="board_search">Search items</label><input id="board_search" name="q" value="{{ query|default('') }}" placeholder="Search by item, category, or location…" aria-label="Search items"></div>
+    <label class="visually-hidden" for="board_status">Item status</label>
+    <select id="board_status" name="status" aria-label="Item status">
+      <option value="all" {% if status_filter|default('all')=='all' %}selected{% endif %}>All statuses</option>
+      <option value="Lost" {% if status_filter|default('all')=='Lost' %}selected{% endif %}>Lost</option>
+      <option value="Found" {% if status_filter|default('all')=='Found' %}selected{% endif %}>Found</option>
+      <option value="Claimed" {% if status_filter|default('all')=='Claimed' %}selected{% endif %}>Claimed</option>
+    </select>
+    <label class="visually-hidden" for="board_category">Item category</label>
+    <select id="board_category" name="category" aria-label="Item category">
+      <option value="all" {% if category_filter|default('all')=='all' %}selected{% endif %}>All categories</option>
+      {% for category in category_choices|default([]) %}
+        <option value="{{ category }}" {% if category_filter|default('all')==category %}selected{% endif %}>{{ category }}</option>
+      {% endfor %}
+    </select>
+    <button type="submit">Search</button>
+  </form>
   <div class="dashboard-main" id="directory">
     <div class="dash-heading"><div><div class="eyebrow">Campus item board</div><h2 style="margin-top:6px">Recent reports</h2></div><span class="item-meta">{{ records|length }} item{{ '' if records|length == 1 else 's' }} listed</span></div>
     {% with show_search=false %}

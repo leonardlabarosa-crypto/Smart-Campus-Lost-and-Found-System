@@ -19,6 +19,22 @@
           <span class="status">{{ 'Administrator' if current_user.role=='admin' else current_user.user_type }}</span>
         </div>
       </div>
+      <h3>Change username</h3>
+      <form method="post" action="{{ url_for('profile') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="action" value="update_username">
+        <label for="profile_username">Username</label>
+        <input id="profile_username" name="username" type="text" value="{{ username_value }}" minlength="3" maxlength="50" autocomplete="username" required>
+        {% if field_errors.get('username') %}<p class="form-hint field-error">{{ field_errors.get('username') }}</p>{% endif %}
+        <p class="form-hint">Use 3-50 letters. Your username is used to log in.</p>
+        <label for="username_current_password">Current password to confirm</label>
+        <div class="password-field">
+          <input id="username_current_password" type="password" name="current_password" autocomplete="current-password" required>
+          <button class="password-toggle" type="button" data-password-toggle="username_current_password" aria-controls="username_current_password" aria-label="Show password" aria-pressed="false">Show</button>
+        </div>
+        {% if field_errors.get('username_password') %}<p class="form-hint field-error">{{ field_errors.get('username_password') }}</p>{% endif %}
+        <button class="btn-secondary" type="submit">Save username</button>
+      </form>
       <h3>Contact details</h3>
       <p style="font-size:13px;margin-top:-3px">Use a Philippine mobile number or Gmail address for item follow-up.</p>
       <form method="post" action="{{ url_for('profile') }}">
@@ -51,6 +67,28 @@
         {% if field_errors.get('email_password') %}<p class="form-hint field-error">{{ field_errors.get('email_password') }}</p>{% endif %}
         <button class="btn-secondary" type="submit">Save recovery email</button>
       </form>
+      {% if can_verify_email %}
+        <p class="form-hint">
+          Gmail match alerts:
+          <strong>{{ 'Verified' if current_user.email_verified else 'Not verified' }}</strong>
+        </p>
+        {% if not current_user.email_verified %}
+          <form method="post" action="{{ url_for('profile') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="action" value="send_email_verification">
+            <label for="verification_current_password">Current password to confirm</label>
+            <div class="password-field">
+              <input id="verification_current_password" type="password" name="current_password" autocomplete="current-password" required>
+              <button class="password-toggle" type="button" data-password-toggle="verification_current_password" aria-controls="verification_current_password" aria-label="Show password" aria-pressed="false">Show</button>
+            </div>
+            {% if field_errors.get('email_verification_password') %}<p class="form-hint field-error">{{ field_errors.get('email_verification_password') }}</p>{% endif %}
+            {% if field_errors.get('email_verification') %}<p class="form-hint field-error">{{ field_errors.get('email_verification') }}</p>{% endif %}
+            <button class="btn-secondary" type="submit">Send verification link</button>
+          </form>
+        {% endif %}
+      {% else %}
+        <p class="form-hint">Only a verified Gmail recovery address can receive possible-match alerts.</p>
+      {% endif %}
       <div class="admin-summary-list">
         <div class="admin-summary-line"><span>Username</span><strong>{{ current_user.username }}</strong></div>
         <div class="admin-summary-line"><span>Account type</span><strong>{{ 'Administrator' if current_user.role=='admin' else current_user.user_type }}</strong></div>

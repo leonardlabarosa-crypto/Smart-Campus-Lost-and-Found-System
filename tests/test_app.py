@@ -107,6 +107,31 @@ class ApplicationTests(unittest.TestCase):
                 application.items.update(normalized_id, record)
         return response
 
+    def create_strong_match(self, verify_lost_email=True, descriptions=None):
+        self.register("lostowner", email="lostowner@gmail.com")
+        self.login("lostowner")
+        self.add_item("LOST001", status="Lost")
+        with application.database() as connection:
+            connection.execute(
+                "UPDATE users SET email_verified=? WHERE username='lostowner'",
+                (int(verify_lost_email),),
+            )
+
+        with self.client.session_transaction() as session:
+            session.clear()
+        self.register("foundowner", email="foundowner@gmail.com")
+        self.login("foundowner")
+        self.add_item("FOUND001", status="Found")
+        if descriptions:
+            with application.database() as connection:
+                for item_id, description in descriptions.items():
+                    connection.execute(
+                        "UPDATE items SET description=? WHERE item_id=?",
+                        (description, item_id),
+                    )
+            application.load()
+        application.match(application.item_by_id("FOUND001"))
+
     def latest_item_id(self):
         with self.client.session_transaction() as session:
             owner_id = session["uid"]
@@ -211,6 +236,35 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(detail.status_code, 200)
         self.assertIn(b"Blue laptop", detail.data)
 
+    def test_item_detail_suggests_only_matching_opposite_status_reports(self):
+        self.register()
+        self.login()
+        self.add_item("ITEM001", status="Found")
+        self.add_item("ITEM002", status="Lost")
+        self.add_item("ITEM003", status="Found")
+
+        detail = self.client.get("/item/ITEM001")
+
+        self.assertEqual(detail.status_code, 200)
+        self.assertIn(b"Possible lost matches", detail.data)
+        self.assertIn(b"ITEM002", detail.data)
+        self.assertIn(b"Dates are within a day", detail.data)
+        self.assertNotIn(b'href="/item/ITEM003"', detail.data)
+
+        dashboard = self.client.get("/")
+        self.assertIn(b"Possible lost-and-found matches", dashboard.data)
+        self.assertIn(b"Same category", dashboard.data)
+
+    def test_dashboard_explains_when_there_are_no_possible_matches(self):
+        self.register()
+        self.login()
+
+        dashboard = self.client.get("/")
+
+        self.assertEqual(dashboard.status_code, 200)
+        self.assertIn(b"Possible lost-and-found matches", dashboard.data)
+        self.assertIn(b"Create a report to get started", dashboard.data)
+
     def test_matching_reads_reports_from_sqlite_when_local_index_is_stale(self):
         self.register()
         self.login()
@@ -225,6 +279,310 @@ class ApplicationTests(unittest.TestCase):
                 "SELECT COUNT(*) FROM notifications"
             ).fetchone()[0]
         self.assertEqual(notification_count, 2)
+
+    def test_matching_database_error_does_not_block_admin_report_creation(self):
+        with application.database() as connection:
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1"
+            ).fetchone()["id"]
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+
+        with patch.object(
+            application,
+            "all_items",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ):
+            response = self.add_item("ITEMMATCHERROR")
+
+        self.assertEqual(response.status_code, 302)
+        with application.database() as connection:
+            item = connection.execute(
+                "SELECT moderation_status FROM items WHERE item_id='ITEMMATCHERROR'"
+            ).fetchone()
+        self.assertEqual(item["moderation_status"], "Approved")
+        dashboard = self.client.get("/")
+        self.assertIn(b"automatic matching could not run", dashboard.data)
+
+    def test_strong_match_queues_one_email_for_lost_reporter_only(self):
+        self.create_strong_match()
+
+        application.match(application.item_by_id("FOUND001"))
+        with application.database() as connection:
+            match_count = connection.execute(
+                "SELECT COUNT(*) FROM match_notifications"
+            ).fetchone()[0]
+            notification_count = connection.execute(
+                "SELECT COUNT(*) FROM notifications"
+            ).fetchone()[0]
+            email_status = connection.execute(
+                "SELECT email_status FROM match_notifications"
+            ).fetchone()["email_status"]
+        self.assertEqual(match_count, 1)
+        self.assertEqual(notification_count, 2)
+        self.assertEqual(email_status, "pending")
+
+        with patch.object(application, "send_match_notification_email") as send_email:
+            self.assertEqual(application.process_pending_match_emails(), 1)
+        send_email.assert_called_once_with("lostowner@gmail.com")
+        with application.database() as connection:
+            sent_at = connection.execute(
+                "SELECT email_sent_at FROM match_notifications"
+            ).fetchone()["email_sent_at"]
+        self.assertIsNotNone(sent_at)
+
+    def test_new_lost_report_matches_an_existing_found_report(self):
+        self.register("foundowner", email="foundowner@gmail.com")
+        self.login("foundowner")
+        self.add_item("FOUND001", status="Found")
+        with self.client.session_transaction() as session:
+            session.clear()
+        self.register("lostowner", email="lostowner@gmail.com")
+        self.login("lostowner")
+        self.add_item("LOST001", status="Lost")
+        with application.database() as connection:
+            connection.execute(
+                "UPDATE users SET email_verified=1 WHERE username='lostowner'"
+            )
+
+        application.match(application.item_by_id("LOST001"))
+
+        with application.database() as connection:
+            match_record = connection.execute(
+                """
+                SELECT lost_item_id,found_item_id,recipient_user_id,email_status
+                FROM match_notifications
+                """
+            ).fetchone()
+            lost_owner_id = connection.execute(
+                "SELECT id FROM users WHERE username='lostowner'"
+            ).fetchone()["id"]
+        self.assertEqual(match_record["lost_item_id"], "LOST001")
+        self.assertEqual(match_record["found_item_id"], "FOUND001")
+        self.assertEqual(match_record["recipient_user_id"], lost_owner_id)
+        self.assertEqual(match_record["email_status"], "pending")
+
+    def test_unverified_gmail_and_weak_description_do_not_send_match_emails(self):
+        self.create_strong_match(verify_lost_email=False)
+        with application.database() as connection:
+            status = connection.execute(
+                "SELECT email_status FROM match_notifications"
+            ).fetchone()["email_status"]
+        self.assertEqual(status, "skipped_unverified")
+        with patch.object(application, "send_match_notification_email") as send_email:
+            self.assertEqual(application.process_pending_match_emails(), 0)
+        send_email.assert_not_called()
+
+    def test_invalid_gmail_address_never_receives_match_alert(self):
+        self.create_strong_match()
+        with application.database() as connection:
+            connection.execute(
+                """
+                UPDATE users
+                SET email='lost..owner@gmail.com',email_verified=1
+                WHERE username='lostowner'
+                """
+            )
+        with patch.object(
+            application, "send_match_notification_email"
+        ) as send_email:
+            self.assertEqual(application.process_pending_match_emails(), 1)
+        send_email.assert_not_called()
+        with application.database() as connection:
+            status = connection.execute(
+                "SELECT email_status FROM match_notifications"
+            ).fetchone()["email_status"]
+        self.assertEqual(status, "skipped_unverified")
+
+    def test_queued_match_email_is_skipped_when_found_item_becomes_claimed(self):
+        self.create_strong_match()
+        with application.database() as connection:
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1"
+            ).fetchone()["id"]
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+
+        claimed = self.client.post(
+            "/admin/item/FOUND001/claimed",
+            data={"csrf_token": self.csrf()},
+        )
+        self.assertEqual(claimed.status_code, 302)
+        with patch.object(
+            application, "send_match_notification_email"
+        ) as send_email:
+            self.assertEqual(application.process_pending_match_emails(), 1)
+        send_email.assert_not_called()
+        with application.database() as connection:
+            status = connection.execute(
+                "SELECT email_status FROM match_notifications"
+            ).fetchone()["email_status"]
+        self.assertEqual(status, "skipped_ineligible")
+
+    def test_weak_description_overlap_does_not_send_match_email(self):
+        self.create_strong_match(
+            descriptions={
+                "LOST001": "Leather wallet with a photo card and a small key.",
+                "FOUND001": "Blue umbrella recovered near the gym entrance.",
+            }
+        )
+        with application.database() as connection:
+            weak_status = connection.execute(
+                "SELECT email_status FROM match_notifications"
+            ).fetchone()["email_status"]
+        self.assertEqual(weak_status, "skipped_weak")
+        with patch.object(
+            application, "send_match_notification_email"
+        ) as send_email:
+            self.assertEqual(application.process_pending_match_emails(), 0)
+        send_email.assert_not_called()
+
+    def test_match_email_failure_is_recorded_and_worker_can_retry(self):
+        self.create_strong_match()
+        with patch.object(
+            application,
+            "send_match_notification_email",
+            side_effect=OSError("SMTP unavailable"),
+        ):
+            self.assertEqual(application.process_pending_match_emails(), 1)
+        with application.database() as connection:
+            failed_attempt = connection.execute(
+                """
+                SELECT email_status,email_attempts,email_sent_at,email_error
+                FROM match_notifications
+                """
+            ).fetchone()
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1"
+            ).fetchone()["id"]
+        self.assertEqual(failed_attempt["email_status"], "failed")
+        self.assertEqual(failed_attempt["email_attempts"], 1)
+        self.assertIsNone(failed_attempt["email_sent_at"])
+        self.assertEqual(failed_attempt["email_error"], "OSError")
+
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+        retry_response = self.client.post(
+            "/admin/match-notification/1/retry",
+            data={"csrf_token": self.csrf()},
+        )
+        self.assertEqual(retry_response.status_code, 302)
+        with patch.object(application, "send_match_notification_email") as send_email:
+            self.assertEqual(application.process_pending_match_emails(), 1)
+        send_email.assert_called_once_with("lostowner@gmail.com")
+        with application.database() as connection:
+            final_status = connection.execute(
+                "SELECT email_status,email_attempts FROM match_notifications"
+            ).fetchone()
+        self.assertEqual(final_status["email_status"], "sent")
+        self.assertEqual(final_status["email_attempts"], 2)
+
+    def test_profile_can_verify_gmail_and_admin_can_review_match(self):
+        self.create_strong_match(verify_lost_email=False)
+        with application.database() as connection:
+            account = connection.execute(
+                "SELECT id FROM users WHERE username='lostowner'"
+            ).fetchone()
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1"
+            ).fetchone()["id"]
+
+        with self.client.session_transaction() as session:
+            session["uid"] = account["id"]
+        mail_environment = {
+            "PUBLIC_BASE_URL": "http://testserver",
+            "SMTP_HOST": "smtp.example.edu",
+            "SMTP_PORT": "587",
+            "SMTP_USERNAME": "",
+            "SMTP_PASSWORD": "",
+            "SMTP_USE_TLS": "true",
+            "SMTP_FROM_EMAIL": "lostfound@example.edu",
+        }
+        with patch.dict(os.environ, mail_environment), patch.object(
+            application, "send_email_message"
+        ) as send_email:
+            response = self.client.post(
+                "/profile",
+                data={
+                    "csrf_token": self.csrf(),
+                    "action": "send_email_verification",
+                    "current_password": "StrongPass123",
+                },
+            )
+        self.assertEqual(response.status_code, 302)
+        send_email.assert_called_once()
+        verification_url = re.search(
+            r"https?://\S+", send_email.call_args.args[2]
+        ).group(0)
+        token = urlparse(verification_url).path.rsplit("/", 1)[-1]
+        with application.database() as connection:
+            stored_hash = connection.execute(
+                "SELECT token_hash FROM email_verification_tokens"
+            ).fetchone()["token_hash"]
+        self.assertEqual(stored_hash, application.reset_token_hash(token))
+
+        verified = self.client.get(urlparse(verification_url).path)
+        self.assertEqual(verified.status_code, 302)
+        with application.database() as connection:
+            user_row = connection.execute(
+                "SELECT email_verified FROM users WHERE username='lostowner'"
+            ).fetchone()
+            email_status = connection.execute(
+                "SELECT email_status FROM match_notifications"
+            ).fetchone()["email_status"]
+        self.assertEqual(user_row["email_verified"], 1)
+        self.assertEqual(email_status, "pending")
+
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+        admin_page = self.client.get("/admin")
+        self.assertEqual(admin_page.status_code, 200)
+        self.assertIn(b"Possible-match review", admin_page.data)
+        self.assertIn(b"Blue laptop", admin_page.data)
+
+    def test_admin_can_dismiss_match_without_approving_a_claim(self):
+        self.create_strong_match()
+        with application.database() as connection:
+            admin_id = connection.execute(
+                "SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1"
+            ).fetchone()["id"]
+            user_id = connection.execute(
+                "SELECT id FROM users WHERE username='foundowner'"
+            ).fetchone()["id"]
+
+        with self.client.session_transaction() as session:
+            session["uid"] = user_id
+        forbidden = self.client.post(
+            "/admin/match-notification/1/dismiss",
+            data={"csrf_token": self.csrf()},
+        )
+        self.assertEqual(forbidden.status_code, 403)
+
+        with self.client.session_transaction() as session:
+            session["uid"] = admin_id
+        dismissed = self.client.post(
+            "/admin/match-notification/1/dismiss",
+            data={"csrf_token": self.csrf()},
+        )
+        self.assertEqual(dismissed.status_code, 302)
+        with application.database() as connection:
+            record = connection.execute(
+                """
+                SELECT review_status,email_status FROM match_notifications
+                """
+            ).fetchone()
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM claims").fetchone()[0],
+                0,
+            )
+        self.assertEqual(record["review_status"], "Dismissed")
+        self.assertEqual(record["email_status"], "dismissed")
+        self.assertEqual(
+            application.possible_matches(
+                application.item_by_id("LOST001")
+            ),
+            [],
+        )
 
     def test_contact_validation_normalizes_supported_values_and_rejects_invalid_values(self):
         valid_contacts = {
@@ -668,7 +1026,7 @@ class ApplicationTests(unittest.TestCase):
         self.login()
         profile = self.client.get("/profile")
         self.assertEqual(profile.status_code, 200)
-        self.assertEqual(profile.get_data(as_text=True).count("data-password-toggle="), 5)
+        self.assertEqual(profile.get_data(as_text=True).count("data-password-toggle="), 6)
 
     def test_registration_accepts_eight_characters_and_rejects_seven(self):
         response = self.register("eightchar", "Strong1A")
@@ -769,6 +1127,68 @@ class ApplicationTests(unittest.TestCase):
         admin_profile = self.client.get("/profile")
         self.assertEqual(admin_profile.status_code, 200)
         self.assertIn(b"Administrator", admin_profile.data)
+
+    def test_profile_can_change_username_and_keep_admin_on_restart(self):
+        self.register()
+        with application.database() as connection:
+            admin = connection.execute(
+                "SELECT id,username FROM users WHERE role='admin' ORDER BY id LIMIT 1"
+            ).fetchone()
+            connection.execute(
+                "UPDATE users SET password=? WHERE id=?",
+                (
+                    application.generate_password_hash("CurrentAdminPass123"),
+                    admin["id"],
+                ),
+            )
+        self.login(admin["username"], "CurrentAdminPass123")
+
+        duplicate = self.client.post(
+            "/profile",
+            data={
+                "csrf_token": self.csrf(),
+                "action": "update_username",
+                "username": "student",
+                "current_password": "CurrentAdminPass123",
+            },
+        )
+        self.assertEqual(duplicate.status_code, 200)
+        self.assertIn(b"That username is already registered.", duplicate.data)
+
+        invalid_password = self.client.post(
+            "/profile",
+            data={
+                "csrf_token": self.csrf(),
+                "action": "update_username",
+                "username": "CampusAdmin",
+                "current_password": "incorrect",
+            },
+        )
+        self.assertEqual(invalid_password.status_code, 200)
+        self.assertIn(b"Current password is incorrect.", invalid_password.data)
+
+        updated = self.client.post(
+            "/profile",
+            data={
+                "csrf_token": self.csrf(),
+                "action": "update_username",
+                "username": "CampusAdmin",
+                "current_password": "CurrentAdminPass123",
+            },
+        )
+        self.assertEqual(updated.status_code, 302)
+
+        with patch.dict(
+            os.environ,
+            {"ADMIN_USERNAME": "", "ADMIN_PASSWORD": ""},
+        ):
+            application.init()
+
+        with application.database() as connection:
+            admins = connection.execute(
+                "SELECT username FROM users WHERE role='admin'"
+            ).fetchall()
+        self.assertEqual([row["username"] for row in admins], ["CampusAdmin"])
 
     def test_profile_can_update_recovery_email(self):
         self.register()
@@ -2191,6 +2611,55 @@ class ApplicationTests(unittest.TestCase):
                         (claim_id,),
                     ).fetchone()
                 )
+
+    def test_public_search_supports_status_and_category_filters(self):
+        self.register()
+        self.login()
+        self.add_item("ITEM001", status="Found")
+
+        matching = self.client.get(
+            "/search?q=blue&status=Found&category=Electronics"
+        )
+        rejected_status = self.client.get(
+            "/search?q=blue&status=Lost&category=Electronics"
+        )
+        rejected_category = self.client.get(
+            "/search?q=blue&status=Found&category=Clothing%20%26%20Accessories"
+        )
+
+        self.assertEqual(matching.status_code, 200)
+        self.assertIn(b"Blue laptop", matching.data)
+        self.assertIn(b'name="status"', matching.data)
+        self.assertIn(b'name="category"', matching.data)
+        self.assertNotIn(b"Blue laptop", rejected_status.data)
+        self.assertNotIn(b"Blue laptop", rejected_category.data)
+
+    def test_future_report_dates_are_rejected(self):
+        self.register()
+        self.login()
+        response = self.client.post(
+            "/add",
+            data={
+                "csrf_token": self.csrf(),
+                "item_id_mode": "manual",
+                "item_id": "ITEMFUTURE",
+                "name": "Future report",
+                "category": "Electronics",
+                "status": "Lost",
+                "description": "A report with an invalid future date",
+                "location": "Library",
+                "date_reported": "2099-12-31",
+                "contact": "09171234567",
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"valid date that is not in the future", response.data)
+        with application.database() as connection:
+            row = connection.execute(
+                "SELECT item_id FROM items WHERE item_id='ITEMFUTURE'"
+            ).fetchone()
+        self.assertIsNone(row)
 
     def test_hash_table_resize_and_delete(self):
         from data_structures import HashTable

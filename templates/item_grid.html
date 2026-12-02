@@ -1,6 +1,20 @@
 {% if show_search|default(true) %}
-  <form class="searchbar" action="/search">
-    <input name="q" value="{{ query|default('') }}" placeholder="Search items, category, or location…" aria-label="Search items">
+  <form class="searchbar searchbar-filtered" action="/search">
+    <div class="searchbar-primary"><label class="visually-hidden" for="grid_search">Search items</label><input id="grid_search" name="q" value="{{ query|default('') }}" placeholder="Search items, category, or location…" aria-label="Search items"></div>
+    <label class="visually-hidden" for="grid_status">Item status</label>
+    <select id="grid_status" name="status" aria-label="Item status">
+      <option value="all" {% if status_filter|default('all')=='all' %}selected{% endif %}>All statuses</option>
+      <option value="Lost" {% if status_filter|default('all')=='Lost' %}selected{% endif %}>Lost</option>
+      <option value="Found" {% if status_filter|default('all')=='Found' %}selected{% endif %}>Found</option>
+      <option value="Claimed" {% if status_filter|default('all')=='Claimed' %}selected{% endif %}>Claimed</option>
+    </select>
+    <label class="visually-hidden" for="grid_category">Item category</label>
+    <select id="grid_category" name="category" aria-label="Item category">
+      <option value="all" {% if category_filter|default('all')=='all' %}selected{% endif %}>All categories</option>
+      {% for category in category_choices|default([]) %}
+        <option value="{{ category }}" {% if category_filter|default('all')==category %}selected{% endif %}>{{ category }}</option>
+      {% endfor %}
+    </select>
     <button type="submit">Search</button>
   </form>
 {% endif %}

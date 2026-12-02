@@ -21,6 +21,33 @@
     <div class="item-detail-description"><dt>Description</dt><dd>{{ record.description }}</dd></div>
     {% if record.can_view_contact %}<div><dt>Contact</dt><dd>{{ record.contact }}</dd></div>{% endif %}
   </dl>
+  {% if possible_matches %}
+    <section class="possible-matches" aria-labelledby="possible-matches-heading">
+      <div class="dash-heading">
+        <div>
+          <h2 id="possible-matches-heading">Possible {{ 'found' if record.status == 'Lost' else 'lost' }} matches</h2>
+          <p>Suggestions compare item name, category, description, location, and reported date.</p>
+        </div>
+        <span class="status">{{ possible_matches|length }} suggestion{{ '' if possible_matches|length == 1 else 's' }}</span>
+      </div>
+      <div class="possible-match-list">
+        {% for suggestion in possible_matches %}
+          <article class="possible-match-card">
+            <div class="possible-match-heading">
+              <div>
+                <h3><a href="{{ url_for('item_detail', iid=suggestion.item_id) }}">{{ suggestion.name }}</a></h3>
+                <span class="item-meta">{{ suggestion.item_id }} · {{ suggestion.category }}</span>
+              </div>
+              <span class="status {{ suggestion.status|lower }}">{{ suggestion.status }}</span>
+            </div>
+            <p class="possible-match-meta">{{ suggestion.location }} · {{ suggestion.date_reported }}</p>
+            <p class="possible-match-meta">Match score: {{ suggestion.match_score }}/10</p>
+            <p class="possible-match-reasons"><strong>Matching details:</strong> {{ suggestion.match_reasons|join(', ') }}</p>
+          </article>
+        {% endfor %}
+      </div>
+    </section>
+  {% endif %}
   {% if record.status == 'Found' and current_user and current_user.role=='student' and record.owner_id != current_user.id %}
     <section class="claim-card item-claim-form" id="claim-form">
       <h2>Claim this item</h2>

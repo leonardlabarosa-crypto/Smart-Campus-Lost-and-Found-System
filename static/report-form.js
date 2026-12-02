@@ -2,6 +2,16 @@
 
 (() => {
   const unsupportedControlCharacters = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/u;
+  const dateInput = document.getElementById("date_reported");
+  if (dateInput) {
+    const today = new Date();
+    const localToday = [
+      today.getFullYear(),
+      String(today.getMonth() + 1).padStart(2, "0"),
+      String(today.getDate()).padStart(2, "0"),
+    ].join("-");
+    dateInput.max = localToday;
+  }
   document.querySelectorAll("[data-item-text]").forEach((field) => {
     const validate = () => {
       const value = field.value;

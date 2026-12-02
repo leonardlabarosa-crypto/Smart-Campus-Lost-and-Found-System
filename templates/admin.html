@@ -12,6 +12,7 @@
 
   <nav class="dashboard-anchor-nav" aria-label="Dashboard sections">
     <a href="#report-review">Report review · {{ stats.pending_reports }} pending</a>
+    <a href="#possible-matches">Possible matches · {{ match_notifications|length }}</a>
     <a href="#found-handoffs">Found handoffs · {{ found_handoffs|length }}</a>
     <a href="#claims">Claim queue{% if stats.pending_claims %} · {{ stats.pending_claims }} pending{% endif %}</a>
     <a href="#reports">Item reports</a>
@@ -59,6 +60,57 @@
       </article>
     {% else %}
       <div class="empty">No student reports are waiting for review.</div>
+    {% endfor %}
+    </div>
+  </section>
+
+  <section class="dash-section" id="possible-matches">
+    <div class="dash-heading">
+      <div><h2>Possible-match review</h2><p>Suggestions are not proof of ownership and do not approve claims.</p></div>
+      <span class="status">{{ match_notifications|length }} recent</span>
+    </div>
+    <div class="claim-list">
+    {% for match in match_notifications %}
+      <article class="claim-card">
+        <div class="claim-head">
+          <div class="claim-title">
+            <a href="{{ url_for('item_detail', iid=match['lost_item_id']) }}">{{ match['lost_name'] }}</a>
+            <span class="item-meta"> · Lost {{ match['lost_item_id'] }}</span>
+            <br>
+            <a href="{{ url_for('item_detail', iid=match['found_item_id']) }}">{{ match['found_name'] }}</a>
+            <span class="item-meta"> · Found {{ match['found_item_id'] }}</span>
+          </div>
+          <span class="claim-status">{{ match['match_score'] }}/10 match score</span>
+        </div>
+        <div class="claim-sub">
+          Review: {{ match['review_status'] }} · Email: {{ match['email_status'].replace('_', ' ') }}
+        </div>
+        {% if match['email_status']=='failed' %}
+          <p class="claim-warning">The notification could not be sent after retries. Check SMTP configuration and the scheduled task.</p>
+        {% elif match['email_status']=='pending' %}
+          <p class="claim-sub">Email is queued for the notification worker.</p>
+        {% endif %}
+        {% if match['email_status']=='failed' %}
+          <form method="post" action="{{ url_for('retry_match_notification_email', notification_id=match['id']) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button class="btn-secondary" type="submit">Queue email retry</button>
+          </form>
+        {% endif %}
+        {% if match['review_status']=='Pending' %}
+          <div class="claim-actions">
+            <form method="post" action="{{ url_for('review_match_notification', notification_id=match['id'], decision='confirm') }}">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button class="btn-secondary" type="submit">Confirm suggestion</button>
+            </form>
+            <form method="post" action="{{ url_for('review_match_notification', notification_id=match['id'], decision='dismiss') }}">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button class="btn-danger" type="submit">Dismiss suggestion</button>
+            </form>
+          </div>
+        {% endif %}
+      </article>
+    {% else %}
+      <div class="empty">No possible matches have been recorded yet.</div>
     {% endfor %}
     </div>
   </section>

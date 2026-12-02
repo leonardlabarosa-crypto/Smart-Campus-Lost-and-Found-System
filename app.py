@@ -79,6 +79,27 @@ recovery_attempts = defaultdict(list)
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 VALID_USER_TYPES = {"Student", "Faculty", "Staff"}
+EMAIL_MATCH_THRESHOLD = 6
+MATCH_DESCRIPTION_STOPWORDS = {
+    "a",
+    "an",
+    "and",
+    "at",
+    "by",
+    "for",
+    "found",
+    "from",
+    "in",
+    "inside",
+    "is",
+    "it",
+    "lost",
+    "of",
+    "on",
+    "the",
+    "to",
+    "with",
+}
 
 
 def conn():
@@ -111,6 +132,7 @@ def init():
                 password TEXT NOT NULL,
                 role TEXT NOT NULL CHECK(role IN ('student','admin')),
                 email TEXT,
+                email_verified INTEGER NOT NULL DEFAULT 0,
                 contact TEXT,
                 user_type TEXT NOT NULL DEFAULT 'Student'
                     CHECK(user_type IN ('Student','Faculty','Staff')),
@@ -174,6 +196,33 @@ def init():
                 created_at TEXT NOT NULL,
                 FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
             );
+            CREATE TABLE IF NOT EXISTS email_verification_tokens(
+                id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                email TEXT NOT NULL,
+                token_hash TEXT UNIQUE NOT NULL,
+                expires_at TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS match_notifications(
+                id INTEGER PRIMARY KEY,
+                lost_item_id TEXT NOT NULL,
+                found_item_id TEXT NOT NULL,
+                recipient_user_id INTEGER NOT NULL,
+                match_score INTEGER NOT NULL,
+                review_status TEXT NOT NULL DEFAULT 'Pending',
+                email_status TEXT NOT NULL,
+                email_attempts INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                last_attempt_at TEXT,
+                email_sent_at TEXT,
+                email_error TEXT,
+                UNIQUE(lost_item_id,found_item_id),
+                FOREIGN KEY(lost_item_id) REFERENCES items(item_id) ON DELETE CASCADE,
+                FOREIGN KEY(found_item_id) REFERENCES items(item_id) ON DELETE CASCADE,
+                FOREIGN KEY(recipient_user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
             """
         )
         user_columns = {
@@ -181,6 +230,10 @@ def init():
         }
         if "email" not in user_columns:
             c.execute("ALTER TABLE users ADD COLUMN email TEXT")
+        if "email_verified" not in user_columns:
+            c.execute(
+                "ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0"
+            )
         if "contact" not in user_columns:
             c.execute("ALTER TABLE users ADD COLUMN contact TEXT")
         if "password_reset_required" not in user_columns:
@@ -201,6 +254,32 @@ def init():
             WHERE email IS NOT NULL AND email != ''
             """
         )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_notifications_user_seen ON notifications(user_id,seen)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_password_reset_user ON password_reset_tokens(user_id)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_email_verification_user ON email_verification_tokens(user_id)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_match_notifications_email_queue "
+            "ON match_notifications(email_status)"
+        )
+        match_notification_columns = {
+            row["name"]
+            for row in c.execute(
+                "PRAGMA table_info(match_notifications)"
+            ).fetchall()
+        }
+        if "review_status" not in match_notification_columns:
+            c.execute(
+                """
+                ALTER TABLE match_notifications
+                ADD COLUMN review_status TEXT NOT NULL DEFAULT 'Pending'
+                """
+            )
         item_columns = {
             row["name"] for row in c.execute("PRAGMA table_info(items)").fetchall()
         }
@@ -223,8 +302,30 @@ def init():
             c.execute("ALTER TABLE claims ADD COLUMN pickup_location TEXT")
         if "collected_at" not in claim_columns:
             c.execute("ALTER TABLE claims ADD COLUMN collected_at TEXT")
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_items_status ON items(status)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_items_moderation_status ON items(moderation_status)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_items_owner_id ON items(owner_id)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_claims_item_status ON claims(item_id,status)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_claims_user_status ON claims(user_id,status)"
+        )
 
-        admin_username = os.getenv("ADMIN_USERNAME", "admin")
+        configured_admin_username = os.getenv("ADMIN_USERNAME", "").strip()
+        if configured_admin_username:
+            admin_username = configured_admin_username
+        else:
+            existing_admin = c.execute(
+                "SELECT username FROM users WHERE role='admin' ORDER BY id LIMIT 1"
+            ).fetchone()
+            admin_username = existing_admin["username"] if existing_admin else "admin"
         admin_password = os.getenv("ADMIN_PASSWORD")
         admin = c.execute(
             "SELECT id FROM users WHERE username=?", (admin_username,)
@@ -380,7 +481,8 @@ def user():
     with database() as c:
         row = c.execute(
             """
-            SELECT id,username,role,email,contact,user_type,password_reset_required
+            SELECT id,username,role,email,email_verified,contact,user_type,
+                   password_reset_required
             FROM users WHERE id=?
             """,
             (uid,),
@@ -406,64 +508,268 @@ def notify(uid, message, item_id):
         )
 
 
+def description_tokens(value):
+    return {
+        token
+        for token in re.findall(r"[a-z0-9]+", (value or "").casefold())
+        if token not in MATCH_DESCRIPTION_STOPWORDS
+    }
+
+
 def score(a, b):
     score_value = 0
-    an = a["name"].lower()
-    bn = b["name"].lower()
+    an = a["name"].strip().casefold()
+    bn = b["name"].strip().casefold()
     score_value += 3 if an == bn else (2 if an in bn or bn in an else 0)
-    score_value += 2 if a["category"].lower() == b["category"].lower() else 0
+    score_value += (
+        2
+        if a["category"].strip().casefold() == b["category"].strip().casefold()
+        else 0
+    )
     score_value += min(
         2,
         len(
-            set(a["description"].lower().split())
-            & set(b["description"].lower().split())
+            description_tokens(a.get("description"))
+            & description_tokens(b.get("description"))
         ),
     )
-    score_value += 1 if a["location"].lower() == b["location"].lower() else 0
+    score_value += (
+        1
+        if a["location"].strip().casefold() == b["location"].strip().casefold()
+        else 0
+    )
+    if valid_date(a.get("date_reported")) and valid_date(b.get("date_reported")):
+        days_apart = abs(
+            (
+                datetime.strptime(a["date_reported"], "%Y-%m-%d").date()
+                - datetime.strptime(b["date_reported"], "%Y-%m-%d").date()
+            ).days
+        )
+        if days_apart <= 1:
+            score_value += 2
+        elif days_apart <= 7:
+            score_value += 1
     return score_value
 
 
-def match(report):
-    if report.get("moderation_status") != "Approved":
+def possible_matches(report, limit=5, candidates=None):
+    if (
+        report.get("moderation_status") != "Approved"
+        or report.get("status") not in {"Lost", "Found"}
+    ):
+        return []
+
+    suggestions = []
+    opposite_status = "Found" if report["status"] == "Lost" else "Lost"
+    candidate_records = all_items() if candidates is None else candidates
+    with database() as c:
+        dismissed_pairs = {
+            (row["lost_item_id"], row["found_item_id"])
+            for row in c.execute(
+                """
+                SELECT lost_item_id,found_item_id
+                FROM match_notifications
+                WHERE review_status='Dismissed'
+                """
+            ).fetchall()
+        }
+    for candidate in candidate_records:
+        if (
+            candidate.get("moderation_status") != "Approved"
+            or candidate.get("status") != opposite_status
+            or candidate["item_id"] == report["item_id"]
+        ):
+            continue
+        pair = (
+            (report["item_id"], candidate["item_id"])
+            if report["status"] == "Lost"
+            else (candidate["item_id"], report["item_id"])
+        )
+        if pair in dismissed_pairs:
+            continue
+
+        match_score = score(report, candidate)
+        reasons = []
+        report_name = report["name"].strip().lower()
+        candidate_name = candidate["name"].strip().lower()
+        if (
+            report_name == candidate_name
+            or report_name in candidate_name
+            or candidate_name in report_name
+        ):
+            reasons.append("Similar item name")
+        if report["category"].strip().lower() == candidate["category"].strip().lower():
+            reasons.append("Same category")
+        description_overlap = description_tokens(
+            report.get("description")
+        ) & description_tokens(candidate.get("description"))
+        if description_overlap:
+            reasons.append("Description details overlap")
+        if report["location"].strip().lower() == candidate["location"].strip().lower():
+            reasons.append("Same location")
+
+        if valid_date(report.get("date_reported")) and valid_date(
+            candidate.get("date_reported")
+        ):
+            days_apart = abs(
+                (
+                    datetime.strptime(report["date_reported"], "%Y-%m-%d").date()
+                    - datetime.strptime(candidate["date_reported"], "%Y-%m-%d").date()
+                ).days
+            )
+            if days_apart <= 1:
+                reasons.append("Dates are within a day")
+            elif days_apart <= 7:
+                reasons.append("Dates are within a week")
+
+        if match_score >= 3:
+            suggestions.append(
+                {
+                    **candidate,
+                    "match_score": match_score,
+                    "match_reasons": reasons,
+                }
+            )
+
+    suggestions.sort(
+        key=lambda candidate: (
+            candidate["match_score"],
+            candidate.get("created_at", ""),
+        ),
+        reverse=True,
+    )
+    return suggestions[:limit]
+
+
+def _match_report(report):
+    if (
+        report.get("moderation_status") != "Approved"
+        or report.get("status") not in {"Lost", "Found"}
+    ):
         return
-    match_index = HashTable()
-    for record in all_items():
-        match_index.insert(record["item_id"], record)
-    notification_rows = []
-    created = datetime.now().isoformat(timespec="seconds")
-    for existing in match_index.values():
+    for existing in all_items():
         if (
             existing.get("moderation_status") == "Approved"
+            and existing.get("status") in {"Lost", "Found"}
             and existing["item_id"] != report["item_id"]
             and {existing["status"], report["status"]} == {"Lost", "Found"}
-            and score(existing, report) >= 4
         ):
-            notifications = (
-                (
-                    existing.get("owner_id"),
-                    f"Possible match: {report['name']} ({report['item_id']}). Review the report.",
-                    report["item_id"],
-                ),
-                (
-                    report.get("owner_id"),
-                    f"Possible match: {existing['name']} ({existing['item_id']}). Review the report.",
-                    existing["item_id"],
-                ),
+            match_score = score(existing, report)
+            if match_score < 3:
+                continue
+
+            lost_report = report if report["status"] == "Lost" else existing
+            found_report = report if report["status"] == "Found" else existing
+            description_overlap = len(
+                description_tokens(lost_report.get("description"))
+                & description_tokens(found_report.get("description"))
             )
-            notification_rows.extend(
-                (owner_id, message, item_id, created)
-                for owner_id, message, item_id in notifications
-                if owner_id
+            category_matches = (
+                lost_report["category"].strip().casefold()
+                == found_report["category"].strip().casefold()
             )
-    if notification_rows:
-        with database() as c:
-            c.executemany(
-                """
-                INSERT INTO notifications(user_id,message,item_id,created)
-                VALUES(?,?,?,?)
-                """,
-                notification_rows,
+            location_matches = (
+                lost_report["location"].strip().casefold()
+                == found_report["location"].strip().casefold()
             )
+            lost_owner_id = lost_report.get("owner_id")
+            found_owner_id = found_report.get("owner_id")
+            if (
+                match_score < EMAIL_MATCH_THRESHOLD
+                or description_overlap < 2
+                or not (category_matches or location_matches)
+            ):
+                email_status = "skipped_weak"
+            elif lost_owner_id == found_owner_id:
+                email_status = "skipped_same_user"
+            else:
+                email_status = "skipped_unverified"
+
+            created = datetime.now().isoformat(timespec="seconds")
+            with database() as c:
+                recipient = None
+                if email_status != "skipped_weak" and lost_owner_id:
+                    recipient = c.execute(
+                        "SELECT email,email_verified FROM users WHERE id=?",
+                        (lost_owner_id,),
+                    ).fetchone()
+                    if email_status != "skipped_same_user":
+                        if (
+                            recipient
+                            and recipient["email_verified"]
+                            and recipient["email"]
+                            and valid_gmail_address(recipient["email"])
+                        ):
+                            email_status = "pending"
+                        elif recipient and recipient["email"]:
+                            email_status = "skipped_unverified"
+                        else:
+                            email_status = "skipped_unverified"
+
+                inserted = c.execute(
+                    """
+                    INSERT OR IGNORE INTO match_notifications
+                    (lost_item_id,found_item_id,recipient_user_id,match_score,
+                     email_status,created_at)
+                    VALUES(?,?,?,?,?,?)
+                    """,
+                    (
+                        lost_report["item_id"],
+                        found_report["item_id"],
+                        lost_owner_id,
+                        match_score,
+                        email_status,
+                        created,
+                    ),
+                ).rowcount
+                if not inserted:
+                    continue
+
+                if match_score >= 4:
+                    notification_rows = (
+                        (
+                            existing.get("owner_id"),
+                            f"Possible match: {report['name']} ({report['item_id']}). Review the report.",
+                            report["item_id"],
+                        ),
+                        (
+                            report.get("owner_id"),
+                            f"Possible match: {existing['name']} ({existing['item_id']}). Review the report.",
+                            existing["item_id"],
+                        ),
+                    )
+                    for owner_id, message, item_id in notification_rows:
+                        if owner_id:
+                            c.execute(
+                                """
+                                INSERT INTO notifications(user_id,message,item_id,created)
+                                SELECT ?,?,?,?
+                                WHERE NOT EXISTS(
+                                    SELECT 1 FROM notifications
+                                    WHERE user_id=? AND item_id=? AND message=?
+                                )
+                                """,
+                                (
+                                    owner_id,
+                                    message,
+                                    item_id,
+                                    created,
+                                    owner_id,
+                                    item_id,
+                                    message,
+                                ),
+                            )
+
+
+def match(report):
+    try:
+        _match_report(report)
+    except sqlite3.Error as error:
+        app.logger.error(
+            "Automatic item matching failed (%s)", type(error).__name__
+        )
+        return False
+    return True
 
 
 def published_items():
@@ -522,6 +828,12 @@ def valid_date(value):
         return False
 
 
+def valid_report_date(value):
+    if not valid_date(value):
+        return False
+    return datetime.strptime(value, "%Y-%m-%d").date() <= datetime.now().date()
+
+
 def valid_email(value):
     return (
         isinstance(value, str)
@@ -540,6 +852,15 @@ GMAIL_PATTERN = re.compile(
     re.IGNORECASE,
 )
 CONTACT_ERROR = "Please enter a valid contact number or Gmail address."
+
+
+def valid_gmail_address(value):
+    match = GMAIL_PATTERN.fullmatch(value) if isinstance(value, str) else None
+    return bool(
+        match
+        and len(match.group(1)) <= 64
+        and ".." not in match.group(1)
+    )
 
 
 def normalize_contact(value):
@@ -616,26 +937,162 @@ def password_email_settings():
 
 
 def send_password_reset_email(recipient, reset_url):
-    settings = password_email_settings()
-    if not settings:
-        raise RuntimeError("Email password recovery is not configured.")
-
-    message = EmailMessage()
-    message["Subject"] = "Reset your Campus Lost & Found password"
-    message["From"] = settings["sender"]
-    message["To"] = recipient
-    message.set_content(
+    send_email_message(
+        recipient,
+        "Reset your Campus Lost & Found password",
         "We received a request to reset your Campus Lost & Found password.\n\n"
         f"Use this link within 30 minutes:\n{reset_url}\n\n"
-        "If you did not request this, you can ignore this email."
+        "If you did not request this, you can ignore this email.",
     )
+
+
+def send_email_message(recipient, subject, body):
+    settings = password_email_settings()
+    if not settings:
+        raise RuntimeError("Outgoing email is not configured.")
+
+    message = EmailMessage()
+    message["Subject"] = subject
+    message["From"] = settings["sender"]
+    message["To"] = recipient
+    message.set_content(body)
 
     with smtplib.SMTP(settings["host"], settings["port"], timeout=15) as smtp:
         if settings["use_tls"]:
             smtp.starttls(context=ssl.create_default_context())
         if settings["username"]:
             smtp.login(settings["username"], settings["password"])
-        smtp.send_message(message)
+        refused = smtp.send_message(message)
+        if refused:
+            raise smtplib.SMTPRecipientsRefused(refused)
+
+
+def send_email_verification_email(recipient, verification_url):
+    send_email_message(
+        recipient,
+        "Verify your Campus Lost & Found email address",
+        "Confirm that this Gmail address belongs to your Campus Lost & Found account "
+        "by opening this link within 24 hours:\n\n"
+        f"{verification_url}\n\n"
+        "If you did not request this, you can ignore this email.",
+    )
+
+
+def send_match_notification_email(recipient):
+    settings = password_email_settings()
+    if not settings:
+        raise RuntimeError("Outgoing email is not configured.")
+    send_email_message(
+        recipient,
+        "Possible match for your lost item",
+        "A possible match has been found for one of your lost-item reports.\n\n"
+        "Sign in to your account and open your dashboard to review it:\n"
+        f"{settings['public_base']}/login\n\n"
+        "This is only a suggestion. Claims still require the existing review process.",
+    )
+
+
+def process_pending_match_emails(limit=20):
+    if limit < 1:
+        raise ValueError("limit must be positive.")
+    with database() as c:
+        rows = c.execute(
+            """
+            SELECT match_notifications.*,users.email,users.email_verified,
+                   lost.status AS lost_status,
+                   lost.moderation_status AS lost_moderation_status,
+                   found.status AS found_status,
+                   found.moderation_status AS found_moderation_status
+            FROM match_notifications
+            JOIN users ON users.id=match_notifications.recipient_user_id
+            JOIN items AS lost ON lost.item_id=match_notifications.lost_item_id
+            JOIN items AS found ON found.item_id=match_notifications.found_item_id
+            WHERE match_notifications.email_status='pending'
+              AND match_notifications.review_status!='Dismissed'
+            ORDER BY match_notifications.id
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+
+    processed = 0
+    for row in rows:
+        attempt_time = datetime.now()
+        with database() as c:
+            claimed = c.execute(
+                """
+                UPDATE match_notifications
+                SET email_status='sending',email_attempts=email_attempts+1,
+                    last_attempt_at=?
+                WHERE id=? AND email_status='pending'
+                  AND review_status!='Dismissed'
+                """,
+                (attempt_time.isoformat(), row["id"]),
+            ).rowcount
+        if not claimed:
+            continue
+        processed += 1
+
+        if (
+            not row["email_verified"]
+            or not row["email"]
+            or not valid_gmail_address(row["email"])
+        ):
+            with database() as c:
+                c.execute(
+                    """
+                    UPDATE match_notifications
+                    SET email_status='skipped_unverified'
+                    WHERE id=? AND email_status='sending'
+                    """,
+                    (row["id"],),
+                )
+            continue
+        if (
+            row["lost_status"] != "Lost"
+            or row["lost_moderation_status"] != "Approved"
+            or row["found_status"] != "Found"
+            or row["found_moderation_status"] != "Approved"
+        ):
+            with database() as c:
+                c.execute(
+                    """
+                    UPDATE match_notifications
+                    SET email_status='skipped_ineligible'
+                    WHERE id=? AND email_status='sending'
+                    """,
+                    (row["id"],),
+                )
+            continue
+
+        try:
+            send_match_notification_email(row["email"])
+        except (OSError, smtplib.SMTPException, RuntimeError) as error:
+            with database() as c:
+                c.execute(
+                    """
+                    UPDATE match_notifications
+                    SET email_status='failed',email_error=?
+                    WHERE id=? AND email_status='sending'
+                    """,
+                    (type(error).__name__, row["id"]),
+                )
+            app.logger.warning(
+                "Match email delivery failed for match notification %s (%s)",
+                row["id"],
+                type(error).__name__,
+            )
+        else:
+            with database() as c:
+                c.execute(
+                    """
+                    UPDATE match_notifications
+                    SET email_status='sent',email_sent_at=?,email_error=NULL
+                    WHERE id=? AND email_status='sending'
+                    """,
+                    (datetime.now().isoformat(timespec="seconds"), row["id"]),
+                )
+    return processed
 
 
 def recovery_rate_limited():
@@ -946,12 +1403,39 @@ def index():
         reverse=True,
     )
     dashboard = None
+    dashboard_matches = []
+    dashboard_match_source_count = 0
     if current_user and current_user["role"] != "admin":
         own_records = [
             record
             for record in records
             if record.get("owner_id") == current_user["id"]
         ]
+        match_sources = [
+            record for record in own_records if record["status"] in {"Lost", "Found"}
+        ]
+        dashboard_match_source_count = len(match_sources)
+        matches_by_item = {}
+        for source in match_sources:
+            for suggestion in possible_matches(source, candidates=records):
+                current = matches_by_item.get(suggestion["item_id"])
+                if (
+                    current is None
+                    or suggestion["match_score"] > current["match_score"]
+                ):
+                    matches_by_item[suggestion["item_id"]] = {
+                        **suggestion,
+                        "source_item_id": source["item_id"],
+                        "source_item_name": source["name"],
+                    }
+        dashboard_matches = sorted(
+            matches_by_item.values(),
+            key=lambda suggestion: (
+                suggestion["match_score"],
+                suggestion.get("created_at", ""),
+            ),
+            reverse=True,
+        )[:8]
         with database() as c:
             claim_count = c.execute(
                 "SELECT COUNT(*) FROM claims WHERE user_id=?",
@@ -967,7 +1451,13 @@ def index():
         "home.html",
         records=decorate_contacts(records),
         dashboard=dashboard,
+        dashboard_matches=dashboard_matches,
+        dashboard_match_source_count=dashboard_match_source_count,
         current_user=current_user,
+        category_choices=CATEGORY_CHOICES,
+        category_filter="all",
+        status_filter="all",
+        query="",
     )
 
 
@@ -986,6 +1476,7 @@ def item_detail(iid):
         "item_detail.html",
         record=decorated_record,
         current_user=current_user,
+        possible_matches=possible_matches(record),
         claim_values={},
         claim_errors={},
     )
@@ -1152,13 +1643,14 @@ def profile():
 
     contact_value = current_user.get("contact") or ""
     email_value = current_user.get("email") or ""
+    username_value = current_user["username"]
     field_errors = {}
     if request.method == "POST":
         action = request.form.get("action", "change_password")
         current_password = request.form.get("current_password", "")
         with database() as c:
             account = c.execute(
-                "SELECT password FROM users WHERE id=?",
+                "SELECT password,email,email_verified FROM users WHERE id=?",
                 (current_user["id"],),
             ).fetchone()
 
@@ -1175,19 +1667,142 @@ def profile():
                 flash("Current password is incorrect.", "error")
             else:
                 try:
+                    email_changed = (
+                        new_email.casefold()
+                        != (account["email"] or "").casefold()
+                    )
                     with database() as c:
                         c.execute(
-                            "UPDATE users SET email=? WHERE id=?",
-                            (new_email, current_user["id"]),
+                            """
+                            UPDATE users
+                            SET email=?,
+                                email_verified=CASE WHEN ? THEN 0 ELSE email_verified END
+                            WHERE id=?
+                            """,
+                            (new_email, int(email_changed), current_user["id"]),
                         )
                         c.execute(
                             "DELETE FROM password_reset_tokens WHERE user_id=?",
                             (current_user["id"],),
                         )
-                    flash("Recovery email updated.", "success")
+                        if email_changed:
+                            c.execute(
+                                "DELETE FROM email_verification_tokens WHERE user_id=?",
+                                (current_user["id"],),
+                            )
+                    flash(
+                        "Recovery email updated. Verify a Gmail address in your profile "
+                        "to receive match alerts."
+                        if email_changed
+                        else "Recovery email updated.",
+                        "success",
+                    )
                     return redirect(url_for("profile"))
                 except sqlite3.IntegrityError:
                     flash("That email address is already associated with an account.", "error")
+        elif action == "send_email_verification":
+            email = (account["email"] or "").strip().lower() if account else ""
+            if not account or not check_password_hash(
+                account["password"], current_password
+            ):
+                field_errors["email_verification_password"] = (
+                    "Current password is incorrect."
+                )
+                flash("Current password is incorrect.", "error")
+            elif not valid_gmail_address(email):
+                field_errors["email_verification"] = (
+                    "A valid Gmail address is required for match alerts."
+                )
+                flash("A valid Gmail address is required for match alerts.", "error")
+            elif account["email_verified"]:
+                flash("This Gmail address is already verified.", "success")
+                return redirect(url_for("profile"))
+            else:
+                try:
+                    mail_settings = password_email_settings()
+                except RuntimeError as error:
+                    app.logger.error(
+                        "Invalid email verification configuration (%s)",
+                        type(error).__name__,
+                    )
+                    mail_settings = None
+                if not mail_settings:
+                    field_errors["email_verification"] = (
+                        "Email delivery is not configured. Contact an administrator."
+                    )
+                    flash(field_errors["email_verification"], "error")
+                else:
+                    with database() as c:
+                        recent_token = c.execute(
+                            """
+                            SELECT created_at FROM email_verification_tokens
+                            WHERE user_id=? ORDER BY created_at DESC LIMIT 1
+                            """,
+                            (current_user["id"],),
+                        ).fetchone()
+                    cooldown_cutoff = (
+                        datetime.now() - timedelta(minutes=5)
+                    ).isoformat()
+                    if recent_token and recent_token["created_at"] > cooldown_cutoff:
+                        field_errors["email_verification"] = (
+                            "Wait five minutes before requesting another verification email."
+                        )
+                        flash(field_errors["email_verification"], "error")
+                    else:
+                        token = token_urlsafe(32)
+                        token_digest = reset_token_hash(token)
+                        created = datetime.now()
+                        with database() as c:
+                            c.execute(
+                                "DELETE FROM email_verification_tokens WHERE user_id=?",
+                                (current_user["id"],),
+                            )
+                            c.execute(
+                                """
+                                INSERT INTO email_verification_tokens
+                                (user_id,email,token_hash,expires_at,created_at)
+                                VALUES(?,?,?,?,?)
+                                """,
+                                (
+                                    current_user["id"],
+                                    email,
+                                    token_digest,
+                                    (created + timedelta(hours=24)).isoformat(),
+                                    created.isoformat(),
+                                ),
+                            )
+                        verification_url = (
+                            mail_settings["public_base"]
+                            + url_for("verify_email", token=token)
+                        )
+                        try:
+                            send_email_verification_email(email, verification_url)
+                        except (
+                            OSError,
+                            smtplib.SMTPException,
+                            RuntimeError,
+                        ) as error:
+                            app.logger.warning(
+                                "Unable to deliver email verification (%s)",
+                                type(error).__name__,
+                            )
+                            with database() as c:
+                                c.execute(
+                                    "DELETE FROM email_verification_tokens "
+                                    "WHERE token_hash=?",
+                                    (token_digest,),
+                                )
+                            field_errors["email_verification"] = (
+                                "Unable to send the verification email. Check the email "
+                                "configuration and try again later."
+                            )
+                            flash(field_errors["email_verification"], "error")
+                        else:
+                            flash(
+                                "Verification link sent. It expires in 24 hours.",
+                                "success",
+                            )
+                            return redirect(url_for("profile"))
         elif action == "update_contact":
             contact_value = request.form.get("contact", "").strip()
             normalized_contact = normalize_contact(contact_value)
@@ -1207,6 +1822,54 @@ def profile():
                     )
                 flash("Contact information updated.", "success")
                 return redirect(url_for("profile"))
+        elif action == "update_username":
+            username_value = request.form.get("username", "").strip()
+            new_username = username_value
+            if len(new_username) < 3 or len(new_username) > 50:
+                field_errors["username"] = (
+                    "Username must be between 3 and 50 characters."
+                )
+                flash("Username must be between 3 and 50 characters.", "error")
+            elif not new_username.isalpha():
+                field_errors["username"] = "Use letters only for your username."
+                flash(
+                    "Username can contain letters only; numbers and symbols are not allowed.",
+                    "error",
+                )
+            elif not account or not check_password_hash(
+                account["password"], current_password
+            ):
+                field_errors["username_password"] = (
+                    "Current password is incorrect."
+                )
+                flash("Current password is incorrect.", "error")
+            else:
+                try:
+                    with database() as c:
+                        existing_username = c.execute(
+                            """
+                            SELECT id FROM users
+                            WHERE username=? COLLATE NOCASE AND id != ?
+                            """,
+                            (new_username, current_user["id"]),
+                        ).fetchone()
+                        if existing_username:
+                            field_errors["username"] = (
+                                "That username is already registered."
+                            )
+                        else:
+                            c.execute(
+                                "UPDATE users SET username=? WHERE id=?",
+                                (new_username, current_user["id"]),
+                            )
+                    if not field_errors:
+                        flash("Your username has been updated.", "success")
+                        return redirect(url_for("profile"))
+                except sqlite3.IntegrityError:
+                    field_errors["username"] = (
+                        "That username is already registered."
+                    )
+                    flash("That username is already registered.", "error")
         elif action == "change_password":
             new_password = request.form.get("new_password", "")
             confirm_password = request.form.get("confirm_password", "")
@@ -1267,12 +1930,71 @@ def profile():
         current_user=current_user,
         contact_value=contact_value,
         email_value=email_value,
+        username_value=username_value,
+        can_verify_email=valid_gmail_address(email_value),
         field_errors=field_errors,
     )
 
 
 def reset_token_hash(token):
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+@app.route("/verify-email/<token>")
+def verify_email(token):
+    if len(token) > 200:
+        abort(404)
+    token_digest = reset_token_hash(token)
+    now = datetime.now().isoformat()
+    with database() as c:
+        verification = c.execute(
+            """
+            SELECT email_verification_tokens.user_id,
+                   email_verification_tokens.email,users.email AS current_email
+            FROM email_verification_tokens
+            JOIN users ON users.id=email_verification_tokens.user_id
+            WHERE email_verification_tokens.token_hash=?
+              AND email_verification_tokens.expires_at>?
+            """,
+            (token_digest, now),
+        ).fetchone()
+
+    if (
+        not verification
+        or verification["email"].casefold()
+        != (verification["current_email"] or "").casefold()
+        or not valid_gmail_address(verification["email"])
+    ):
+        flash("This email verification link is invalid or expired.", "error")
+        return redirect(url_for("login"))
+
+    with database() as c:
+        c.execute(
+            """
+            UPDATE users SET email_verified=1
+            WHERE id=? AND email=? COLLATE NOCASE
+            """,
+            (verification["user_id"], verification["email"]),
+        )
+        c.execute(
+            "DELETE FROM email_verification_tokens WHERE user_id=?",
+            (verification["user_id"],),
+        )
+        c.execute(
+            """
+            UPDATE match_notifications
+            SET email_status='pending',email_error=NULL
+            WHERE recipient_user_id=? AND email_status='skipped_unverified'
+              AND review_status!='Dismissed'
+              AND match_score>=?
+            """,
+            (verification["user_id"], EMAIL_MATCH_THRESHOLD),
+        )
+    flash("Your Gmail address has been verified.", "success")
+    current_user = user()
+    if current_user and current_user["id"] == verification["user_id"]:
+        return redirect(url_for("profile"))
+    return redirect(url_for("login"))
 
 
 @app.route("/forgot-password", methods=["GET", "POST"])
@@ -1440,27 +2162,40 @@ def reset_password(token):
 @app.route("/search")
 def search():
     query = request.args.get("q", "").lower().strip()
+    status_filter = request.args.get("status", "all").strip()
+    category_filter = request.args.get("category", "all").strip()
+    if status_filter not in {"all", *VALID_STATUSES}:
+        status_filter = "all"
+    if category_filter != "all" and category_filter not in CATEGORY_CHOICES:
+        category_filter = "all"
     records = [
         record
         for record in published_items()
-        if not query
-        or query
-        in " ".join(
-            str(record.get(key, ""))
-            for key in (
-                "item_id",
-                "name",
-                "category",
-                "description",
-                "location",
-                "status",
-            )
-        ).lower()
+        if (
+            not query
+            or query
+            in " ".join(
+                str(record.get(key, ""))
+                for key in (
+                    "item_id",
+                    "name",
+                    "category",
+                    "description",
+                    "location",
+                    "status",
+                )
+            ).lower()
+        )
+        and (status_filter == "all" or record["status"] == status_filter)
+        and (category_filter == "all" or record["category"] == category_filter)
     ]
     return render_template(
         "home.html",
         records=decorate_contacts(records),
         query=query,
+        category_choices=CATEGORY_CHOICES,
+        category_filter=category_filter,
+        status_filter=status_filter,
     )
 
 
@@ -1542,9 +2277,9 @@ def add():
         elif record["status"] not in VALID_STATUSES:
             field_errors["status"] = "Choose Lost or Found."
             flash("Invalid item status.", "error")
-        elif not valid_date(record["date_reported"]):
-            field_errors["date_reported"] = "Enter a valid report date."
-            flash("Date lost or found must use YYYY-MM-DD format.", "error")
+        elif not valid_report_date(record["date_reported"]):
+            field_errors["date_reported"] = "Enter a valid date that is not in the future."
+            flash("Date lost or found must be a valid date that is not in the future.", "error")
         elif (
             len(record["name"]) > 150
             or len(record["location"]) > 200
@@ -1640,11 +2375,17 @@ def add():
                 raise
             items.insert(record["item_id"], record)
             if moderation_status == "Approved":
-                match(record)
-                flash(
-                    f"Report saved as {record['item_id']}; possible matches checked.",
-                    "success",
-                )
+                if match(record):
+                    flash(
+                        f"Report saved as {record['item_id']}; possible matches checked.",
+                        "success",
+                    )
+                else:
+                    flash(
+                        f"Report {record['item_id']} was saved, but automatic matching "
+                        "could not run. Please ask an administrator to review it.",
+                        "error",
+                    )
             else:
                 flash(
                     f"Report {record['item_id']} submitted for admin review. It will appear after approval.",
@@ -1765,9 +2506,9 @@ def edit(iid):
         elif candidate["status"] not in VALID_STATUSES:
             field_errors["status"] = "Choose a valid report type."
             flash("Invalid item status.", "error")
-        elif not valid_date(candidate["date_reported"]):
-            field_errors["date_reported"] = "Enter a valid report date."
-            flash("Date lost or found must use YYYY-MM-DD format.", "error")
+        elif not valid_report_date(candidate["date_reported"]):
+            field_errors["date_reported"] = "Enter a valid date that is not in the future."
+            flash("Date lost or found must be a valid date that is not in the future.", "error")
         elif (
             len(candidate["name"]) > 150
             or len(candidate["location"]) > 200
@@ -2001,6 +2742,7 @@ def claim(iid):
             "item_detail.html",
             record=decorated_record,
             current_user=current_user,
+            possible_matches=possible_matches(record),
             claim_values={"message": message},
             claim_errors={
                 "message": message_error,
@@ -2166,6 +2908,20 @@ def admin():
             ORDER BY found_reports.created_at DESC
             """
         ).fetchall()
+        match_notifications = c.execute(
+            """
+            SELECT match_notifications.*,lost.name AS lost_name,
+                   found.name AS found_name
+            FROM match_notifications
+            JOIN items AS lost
+                ON lost.item_id=match_notifications.lost_item_id
+            JOIN items AS found
+                ON found.item_id=match_notifications.found_item_id
+            ORDER BY match_notifications.created_at DESC,
+                     match_notifications.match_score DESC
+            LIMIT 100
+            """
+        ).fetchall()
 
         owner_names = {
             row["item_id"]: row["username"]
@@ -2226,6 +2982,7 @@ def admin():
         item_filter=item_filter,
         item_query=item_query,
         found_handoffs=found_handoffs,
+        match_notifications=match_notifications,
         current_user=current_user,
     )
 
@@ -2264,13 +3021,18 @@ def review_report(iid, decision):
     updated_record["moderation_status"] = moderation_status
     items.insert(iid, updated_record)
     if moderation_status == "Approved":
-        match(updated_record)
+        matching_succeeded = match(updated_record)
         notify(
             updated_record.get("owner_id"),
             f"Your report {iid} was approved and is now visible.",
             iid,
         )
-        flash("Report approved and published.", "success")
+        flash(
+            "Report approved and published."
+            if matching_succeeded
+            else "Report approved and published, but automatic matching could not run.",
+            "success" if matching_succeeded else "error",
+        )
     else:
         notify(
             updated_record.get("owner_id"),
@@ -2279,6 +3041,76 @@ def review_report(iid, decision):
         )
         flash("Report rejected and kept hidden.", "success")
     return redirect(url_for("admin") + "#report-review")
+
+
+@app.route("/admin/match-notification/<int:notification_id>/retry", methods=["POST"])
+def retry_match_notification_email(notification_id):
+    current_user = user()
+    if not current_user or current_user["role"] != "admin":
+        abort(403)
+    with database() as c:
+        cursor = c.execute(
+            """
+            UPDATE match_notifications
+            SET email_status='pending',email_error=NULL
+            WHERE id=? AND email_status='failed'
+              AND review_status!='Dismissed'
+            """,
+            (notification_id,),
+        )
+    if cursor.rowcount != 1:
+        flash("Only failed match emails can be retried.", "error")
+    else:
+        flash("Match email queued for retry.", "success")
+    return redirect(url_for("admin") + "#possible-matches")
+
+
+@app.route(
+    "/admin/match-notification/<int:notification_id>/<decision>",
+    methods=["POST"],
+)
+def review_match_notification(notification_id, decision):
+    current_user = user()
+    if not current_user or current_user["role"] != "admin":
+        abort(403)
+    review_statuses = {"confirm": "Confirmed", "dismiss": "Dismissed"}
+    if decision not in review_statuses:
+        abort(404)
+    with database() as c:
+        row = c.execute(
+            "SELECT review_status,email_status FROM match_notifications WHERE id=?",
+            (notification_id,),
+        ).fetchone()
+        if not row:
+            abort(404)
+        if row["review_status"] != "Pending":
+            flash("This possible match has already been reviewed.", "error")
+            return redirect(url_for("admin") + "#possible-matches")
+        if decision == "dismiss":
+            c.execute(
+                """
+                UPDATE match_notifications
+                SET review_status='Dismissed',
+                    email_status=CASE
+                        WHEN email_status IN ('pending','failed') THEN 'dismissed'
+                        ELSE email_status
+                    END
+                WHERE id=?
+                """,
+                (notification_id,),
+            )
+        else:
+            c.execute(
+                "UPDATE match_notifications SET review_status='Confirmed' WHERE id=?",
+                (notification_id,),
+            )
+    flash(
+        "Possible match confirmed for review."
+        if decision == "confirm"
+        else "Possible match dismissed.",
+        "success",
+    )
+    return redirect(url_for("admin") + "#possible-matches")
 
 
 @app.route("/admin/item/<iid>/claimed", methods=["POST"])
@@ -2471,8 +3303,14 @@ def mark_found(iid):
         updated_record = dict(record)
         updated_record["status"] = "Found"
         items.insert(iid, updated_record)
-        match(updated_record)
-        flash("Finder and pickup details sent to the administrator.", "success")
+        matching_succeeded = match(updated_record)
+        flash(
+            "Finder and pickup details sent to the administrator."
+            if matching_succeeded
+            else "Finder and pickup details were sent, but automatic matching "
+            "could not run.",
+            "success" if matching_succeeded else "error",
+        )
         return redirect(url_for("index"))
 
     if request.method == "GET":
@@ -2486,14 +3324,19 @@ def mark_found(iid):
         updated_record = dict(record)
         updated_record["status"] = "Found"
         save(updated_record)
-        match(updated_record)
+        matching_succeeded = match(updated_record)
         if current_user["role"] == "admin":
             notify(
                 record.get("owner_id"),
                 f"An administrator marked item {iid} as found.",
                 iid,
             )
-        flash("Item marked as found.", "success")
+        flash(
+            "Item marked as found."
+            if matching_succeeded
+            else "Item marked as found, but automatic matching could not run.",
+            "success" if matching_succeeded else "error",
+        )
 
     return redirect(url_for("admin") if current_user["role"] == "admin" else url_for("index"))
 

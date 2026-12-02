@@ -6,6 +6,11 @@ document.addEventListener("submit", (event) => {
   }
 
   const form = event.target;
+  const confirmation = form.dataset.confirm;
+  if (confirmation && !window.confirm(confirmation)) {
+    event.preventDefault();
+    return;
+  }
   const submitter = event.submitter || form.querySelector(
     'button[type="submit"], button:not([type])',
   );
