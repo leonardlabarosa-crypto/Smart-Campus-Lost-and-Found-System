@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block body %}
+<section class="page-panel">
+  <div class="dashboard-kicker">Email verification</div>
+  <h1>Confirm your recovery email</h1>
+  <p>Continue to verify this Gmail address for match notifications. Opening the link alone does not change your account.</p>
+  <form method="post" action="{{ url_for('verify_email', token=token) }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit">Verify email address</button>
+  </form>
+</section>
+{% endblock %}

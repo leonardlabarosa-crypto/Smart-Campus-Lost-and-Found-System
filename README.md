@@ -15,7 +15,8 @@ Automatic matching compares approved Lost and Found reports using item name, cat
 Set these environment variables before starting the app:
 
 - `SECRET_KEY`: required outside local debug mode; must be a non-placeholder value of at least 32 characters and remain stable across restarts.
-- `SESSION_COOKIE_SECURE=true` when serving over HTTPS.
+- `SESSION_COOKIE_SECURE`: defaults to `true` outside debug mode; set it to `false` only for local HTTP development.
+- `CAMPUS_DB_PATH`: optional absolute path override for isolated testing. Leave it unset in production unless intentionally changing the database location.
 - `ADMIN_USERNAME`: optional administrator login name to manage at startup. If omitted, an existing admin's current username is kept; a fresh database uses `admin`.
 - `ADMIN_PASSWORD`: a strong administrator password.
 - `FLASK_DEBUG=true` enables debug mode for local development only.
@@ -62,6 +63,32 @@ On first startup, the app migrates legacy records from `items.json` into SQLite 
 
 The matching feature uses a safe additive migration: it adds `users.email_verified` with a default of false, creates one-time email-verification tokens, and creates a unique Lost/Found pair queue with match scores and email-delivery status. Existing accounts, reports, claims, and notifications are preserved; existing emails must be verified before match alerts are sent.
 
+## Security protections
+
+Passwords are stored as Werkzeug hashes. Successful login renews the session and rotates its CSRF token; session cookies have a 12-hour lifetime. Password changes and resets invalidate other sessions for that account. Existing sessions are invalidated once when the additive security migration runs, so users must sign in again.
+
+Login throttling allows up to 10 failed attempts per source IP and IP/username pair in 15 minutes; password-recovery requests are limited to 5 per source IP in 30 minutes. SQLite keeps these limits shared across PythonAnywhere worker processes. Only keyed hashes of rate-limit scopes are stored, not raw usernames or IP addresses. Security logs record event type and endpoint, not passwords, tokens, email addresses, or raw IP addresses. Dynamic responses are marked `no-store`; claim-proof files remain outside `static`, are served only through an admin-authorized route, and receive owner-only filesystem permissions on POSIX deployments.
+
+These are layered protections, not a guarantee against breaches. SQLite data and backups are not encrypted by the app, and MFA is not implemented; restrict database, upload, backup, and WSGI-config file access, keep private backups, use unique administrator credentials, and consider adding MFA before handling highly sensitive data.
+
+Security migration changes are additive: `users.auth_version` is added with a default and existing accounts receive a new version to revoke old sessions; a `login_attempts` table stores temporary throttle state. No account password, report, claim, notification, or uploaded file is deleted or replaced.
+
+### PythonAnywhere deployment and migration safety
+
+Before the first reload of the updated code, create a private SQLite backup outside the project directory. For example, from a PythonAnywhere Bash console, replace the database path with its current production location; the timestamp makes each backup a new file:
+
+```bash
+DB_PATH="/home/your-username/Smart-Campus-Lost-and-Found-System/campus.db"
+BACKUP_PATH="$HOME/campus.db.before-security-$(date -u +%Y%m%dT%H%M%SZ).sqlite3"
+DB_PATH="$DB_PATH" BACKUP_PATH="$BACKUP_PATH" python -c 'import os,sqlite3; source=sqlite3.connect(os.environ["DB_PATH"]); backup=sqlite3.connect(os.environ["BACKUP_PATH"]); source.backup(backup); backup.close(); source.close()'
+```
+
+Keep the backup private and verify that the command completed before reloading. The migration runs during app initialization and only adds the column/table described above. For rollback, the previous app code can safely ignore these additive schema elements; no database restore is needed. If a restore is necessary, stop the app first and understand that restoring the snapshot discards writes made after that snapshot.
+
+No new packages or WSGI entry-point changes are required. Install the existing dependencies in the PythonAnywhere virtual environment with `pip install -r requirements.txt`. Keep `SECRET_KEY`, SMTP credentials, and any `ADMIN_PASSWORD` in PythonAnywhere environment configuration or its private WSGI configuration file, never in the repository. The app does not load `.env` files by itself. Set `FLASK_DEBUG=false`, `SESSION_COOKIE_SECURE=true`, and a stable, random `SECRET_KEY` of at least 32 characters. Keep the existing WSGI application import pointing to this project's `app` module, then reload the web app after setting variables and installing code. Leave `CAMPUS_DB_PATH` unset to keep using the existing `campus.db`.
+
+The sample `.env.example` uses `SESSION_COOKIE_SECURE=true`. For local HTTP development only, set `FLASK_DEBUG=true` and `SESSION_COOKIE_SECURE=false`; the app refuses an insecure-cookie setting when debug mode is off. On production HTTPS, keep the secure-cookie setting enabled. Review PythonAnywhere's static-file mappings to ensure they serve only `static/`, never the project root or `claim_proofs/`.
+
 ## Error handling
 
 The app validates form inputs on the server and in the browser where applicable. HTTP errors (400, 403, 404, 405, 409, and 413) and unexpected server errors use a branded, non-technical error page; unexpected errors are logged server-side without exposing tracebacks or database details to users. Uploads are validated and written atomically so failed writes do not leave partial files or records. Keep `FLASK_DEBUG` unset or `false` in production.
@@ -69,5 +96,9 @@ The app validates form inputs on the server and in the browser where applicable.
 ## Tests
 
 ```powershell
+$testDb = Join-Path $env:TEMP ("campus-security-" + [guid]::NewGuid().ToString("N") + ".db")
+$env:CAMPUS_DB_PATH = $testDb
 python -m unittest discover -s tests -p "test_*.py"
+Remove-Item -LiteralPath $testDb
+Remove-Item Env:CAMPUS_DB_PATH
 ```

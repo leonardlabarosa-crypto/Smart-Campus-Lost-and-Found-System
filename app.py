@@ -2,6 +2,7 @@ import os
 import sqlite3
 import json
 import hashlib
+import hmac
 import re
 import smtplib
 import ssl
@@ -10,7 +11,6 @@ from io import BytesIO
 from datetime import datetime, timedelta
 from pathlib import Path
 from secrets import token_hex, token_urlsafe
-from collections import defaultdict
 from contextlib import contextmanager
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -48,13 +48,28 @@ if not configured_secret_key:
 elif len(configured_secret_key) < 32:
     raise RuntimeError("SECRET_KEY must be at least 32 characters long.")
 app.secret_key = configured_secret_key
+configured_secure_cookie = os.getenv("SESSION_COOKIE_SECURE", "").strip().lower()
+if not DEBUG_MODE and configured_secure_cookie not in {"", "true"}:
+    raise RuntimeError("SESSION_COOKIE_SECURE must be true outside local development.")
+secure_cookie = (
+    configured_secure_cookie == "true"
+    if DEBUG_MODE
+    else True
+)
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
-    SESSION_COOKIE_SECURE=os.getenv("SESSION_COOKIE_SECURE", "false").lower() == "true",
+    SESSION_COOKIE_SECURE=secure_cookie,
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
+    SESSION_REFRESH_EACH_REQUEST=False,
 )
 
-DB = Path(__file__).with_name("campus.db")
+configured_database_path = os.getenv("CAMPUS_DB_PATH", "").strip()
+DB = (
+    Path(configured_database_path)
+    if configured_database_path
+    else Path(__file__).with_name("campus.db")
+)
 LEGACY_DATA = Path(__file__).with_name("items.json")
 UPLOAD_FOLDER = Path(__file__).with_name("static") / "uploads"
 CLAIM_PROOF_FOLDER = Path(__file__).with_name("claim_proofs")
@@ -74,8 +89,6 @@ ITEM_CATEGORIES = (
     "Documents & IDs",
 )
 CATEGORY_CHOICES = (*ITEM_CATEGORIES, "Other")
-login_attempts = defaultdict(list)
-recovery_attempts = defaultdict(list)
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 VALID_USER_TYPES = {"Student", "Faculty", "Staff"}
@@ -134,6 +147,7 @@ def init():
                 email TEXT,
                 email_verified INTEGER NOT NULL DEFAULT 0,
                 contact TEXT,
+                auth_version INTEGER NOT NULL DEFAULT 0,
                 user_type TEXT NOT NULL DEFAULT 'Student'
                     CHECK(user_type IN ('Student','Faculty','Staff')),
                 password_reset_required INTEGER NOT NULL DEFAULT 0
@@ -223,6 +237,12 @@ def init():
                 FOREIGN KEY(found_item_id) REFERENCES items(item_id) ON DELETE CASCADE,
                 FOREIGN KEY(recipient_user_id) REFERENCES users(id) ON DELETE CASCADE
             );
+            CREATE TABLE IF NOT EXISTS login_attempts(
+                scope_hash TEXT PRIMARY KEY,
+                attempts INTEGER NOT NULL,
+                window_started_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
         user_columns = {
@@ -240,6 +260,11 @@ def init():
             c.execute(
                 "ALTER TABLE users ADD COLUMN password_reset_required INTEGER NOT NULL DEFAULT 0"
             )
+        if "auth_version" not in user_columns:
+            c.execute(
+                "ALTER TABLE users ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 0"
+            )
+            c.execute("UPDATE users SET auth_version=1")
         if "user_type" not in user_columns:
             c.execute(
                 """
@@ -266,6 +291,10 @@ def init():
         c.execute(
             "CREATE INDEX IF NOT EXISTS idx_match_notifications_email_queue "
             "ON match_notifications(email_status)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_login_attempts_updated "
+            "ON login_attempts(updated_at)"
         )
         match_notification_columns = {
             row["name"]
@@ -347,13 +376,14 @@ def init():
             )
         elif admin_password:
             c.execute(
-                "UPDATE users SET password=? WHERE username=?",
+                "UPDATE users SET password=?,auth_version=auth_version+1 WHERE username=?",
                 (generate_password_hash(admin_password), admin_username),
             )
         else:
             app.logger.warning(
                 "No ADMIN_PASSWORD set. The existing admin password will be preserved."
             )
+    secure_claim_proof_storage()
 
 
 def load():
@@ -482,12 +512,123 @@ def user():
         row = c.execute(
             """
             SELECT id,username,role,email,email_verified,contact,user_type,
-                   password_reset_required
+                   password_reset_required,auth_version
             FROM users WHERE id=?
             """,
             (uid,),
         ).fetchone()
-    return dict(row) if row else None
+    if not row or session.get("auth_version", 0) != row["auth_version"]:
+        session.clear()
+        return None
+    account = dict(row)
+    account.pop("auth_version")
+    return account
+
+
+def security_event(event):
+    app.logger.warning(
+        "Security event %s at endpoint=%s method=%s",
+        event,
+        request.endpoint or "<unmatched>",
+        request.method,
+    )
+
+
+def rate_limit_key(scope):
+    return hmac.new(
+        app.secret_key.encode("utf-8"),
+        scope.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def login_rate_keys(username):
+    address = request.remote_addr or "unknown"
+    normalized_username = username.strip().casefold()[:254]
+    return (
+        rate_limit_key(f"login-ip:{address}"),
+        rate_limit_key(f"login-account:{address}:{normalized_username}"),
+    )
+
+
+def rate_limit_exceeded(scope_hashes, limit, window, consume=False, event=None):
+    now = datetime.now().replace(microsecond=0)
+    now_text = now.isoformat()
+    cutoff_text = (now - window).isoformat()
+    rows = {}
+    limited = False
+    newly_limited = False
+    with database() as c:
+        c.execute("BEGIN IMMEDIATE")
+        c.execute(
+            "DELETE FROM login_attempts WHERE updated_at<?",
+            ((now - timedelta(days=1)).isoformat(),),
+        )
+        for scope_hash in scope_hashes:
+            row = c.execute(
+                """
+                SELECT attempts,window_started_at FROM login_attempts
+                WHERE scope_hash=?
+                """,
+                (scope_hash,),
+            ).fetchone()
+            rows[scope_hash] = (
+                row
+                if row and row["window_started_at"] >= cutoff_text
+                else None
+            )
+        limited_rows = [
+            (scope_hash, row)
+            for scope_hash, row in rows.items()
+            if row and row["attempts"] >= limit
+        ]
+        if limited_rows:
+            limited = True
+            for scope_hash, row in limited_rows:
+                if row["attempts"] == limit:
+                    c.execute(
+                        """
+                        UPDATE login_attempts
+                        SET attempts=attempts+1,updated_at=?
+                        WHERE scope_hash=?
+                        """,
+                        (now_text, scope_hash),
+                    )
+                    newly_limited = True
+        elif consume:
+            for scope_hash, row in rows.items():
+                if row:
+                    c.execute(
+                        """
+                        UPDATE login_attempts
+                        SET attempts=attempts+1,updated_at=?
+                        WHERE scope_hash=?
+                        """,
+                        (now_text, scope_hash),
+                    )
+                else:
+                    c.execute(
+                        """
+                        INSERT INTO login_attempts
+                        (scope_hash,attempts,window_started_at,updated_at)
+                        VALUES(?,1,?,?)
+                        ON CONFLICT(scope_hash) DO UPDATE SET
+                            attempts=1,window_started_at=excluded.window_started_at,
+                            updated_at=excluded.updated_at
+                        """,
+                        (scope_hash, now_text, now_text),
+                    )
+    if newly_limited and event:
+        security_event(event)
+    return limited
+
+
+def clear_login_attempts(scope_hashes):
+    with database() as c:
+        c.executemany(
+            "DELETE FROM login_attempts WHERE scope_hash=?",
+            [(scope_hash,) for scope_hash in scope_hashes],
+        )
 
 
 def notify(uid, message, item_id):
@@ -1097,18 +1238,17 @@ def process_pending_match_emails(limit=20):
 
 def recovery_rate_limited():
     address = request.remote_addr or "unknown"
-    now = datetime.now()
-    cutoff = now - timedelta(minutes=30)
-    recovery_attempts[address] = [
-        attempt for attempt in recovery_attempts[address] if attempt > cutoff
-    ]
-    if len(recovery_attempts[address]) >= 5:
-        return True
-    recovery_attempts[address].append(now)
-    return False
+    limited = rate_limit_exceeded(
+        (rate_limit_key(f"recovery-ip:{address}"),),
+        limit=5,
+        window=timedelta(minutes=30),
+        consume=True,
+        event="password_recovery_rate_limited",
+    )
+    return limited
 
 
-def save_validated_image(upload, destination_folder):
+def save_validated_image(upload, destination_folder, private=False):
     if not upload or not upload.filename:
         return None
 
@@ -1133,8 +1273,18 @@ def save_validated_image(upload, destination_folder):
     destination_path = destination_folder / filename
     temporary_path = destination_folder / f".{uuid4().hex}.tmp"
     try:
-        destination_folder.mkdir(parents=True, exist_ok=True)
+        if private and destination_folder.is_symlink():
+            raise OSError("private image storage path must not be a symbolic link")
+        destination_folder.mkdir(
+            parents=True,
+            exist_ok=True,
+            mode=0o700 if private else 0o755,
+        )
+        if private and os.name == "posix":
+            os.chmod(destination_folder, 0o700)
         with temporary_path.open("xb") as image_file:
+            if os.name == "posix":
+                os.chmod(temporary_path, 0o600 if private else 0o644)
             image_file.write(output.getvalue())
         os.replace(temporary_path, destination_path)
     except OSError as error:
@@ -1167,7 +1317,47 @@ def save_item_image(upload):
 
 
 def save_claim_proof_image(upload):
-    return save_validated_image(upload, CLAIM_PROOF_FOLDER)
+    return save_validated_image(upload, CLAIM_PROOF_FOLDER, private=True)
+
+
+def secure_claim_proof_storage():
+    if os.name != "posix" or not CLAIM_PROOF_FOLDER.exists():
+        return
+    if CLAIM_PROOF_FOLDER.is_symlink():
+        app.logger.error("Claim-proof storage must not be a symbolic link")
+        return
+    try:
+        os.chmod(CLAIM_PROOF_FOLDER, 0o700)
+    except OSError as error:
+        app.logger.error(
+            "Unable to secure the claim-proof directory (%s)",
+            type(error).__name__,
+            exc_info=(type(error), error, error.__traceback__),
+        )
+    for proof_file in CLAIM_PROOF_FOLDER.iterdir():
+        if proof_file.is_symlink() or not proof_file.is_file():
+            continue
+        try:
+            os.chmod(proof_file, 0o600)
+        except OSError as error:
+            app.logger.error(
+                "Unable to secure a stored claim-proof file (%s)",
+                type(error).__name__,
+                exc_info=(type(error), error, error.__traceback__),
+            )
+
+
+def claim_proof_file(filename):
+    if (
+        not filename
+        or Path(filename).name != filename
+        or CLAIM_PROOF_FOLDER.is_symlink()
+    ):
+        return None
+    proof_file = CLAIM_PROOF_FOLDER / filename
+    if proof_file.is_symlink() or not proof_file.is_file():
+        return None
+    return proof_file
 
 
 def remove_stored_image(image_file):
@@ -1272,7 +1462,11 @@ def csrf_protection():
     if not session.get("csrf_token"):
         session["csrf_token"] = token_hex(32)
     supplied = request.form.get("csrf_token")
-    if not supplied or supplied != session["csrf_token"]:
+    if not supplied or not hmac.compare_digest(
+        supplied,
+        session["csrf_token"],
+    ):
+        security_event("csrf_rejected")
         abort(400, "Invalid or missing CSRF token")
     return None
 
@@ -1281,12 +1475,18 @@ def csrf_protection():
 def security_headers(response):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
     response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; style-src 'self' 'unsafe-inline'; "
-        "script-src 'self'; img-src 'self' data:"
+        "default-src 'self'; base-uri 'self'; form-action 'self'; "
+        "frame-ancestors 'none'; object-src 'none'; "
+        "style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:"
     )
+    response.headers["X-Permitted-Cross-Domain-Policies"] = "none"
+    if request.endpoint != "static" and not response.headers.get("Cache-Control"):
+        response.headers["Cache-Control"] = "no-store"
+    if app.config["SESSION_COOKIE_SECURE"]:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
     return response
 
 
@@ -1347,6 +1547,8 @@ def handle_http_error(error):
                 request.method,
                 endpoint,
             )
+    elif status_code == 403:
+        security_event("authorization_denied")
     elif status_code >= 400:
         app.logger.info(
             "HTTP %s at %s %s",
@@ -1576,46 +1778,60 @@ def register():
     )
 
 
-def login_limited():
-    address = request.remote_addr or "unknown"
-    now = datetime.now()
-    cutoff = now - timedelta(minutes=15)
-    login_attempts[address] = [
-        attempt for attempt in login_attempts[address] if attempt > cutoff
-    ]
-    return len(login_attempts[address]) >= 10
+def renew_authenticated_session(user_id, auth_version):
+    session.clear()
+    session.permanent = True
+    session["uid"] = user_id
+    session["auth_version"] = auth_version
+    session["csrf_token"] = token_hex(32)
 
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
     field_errors = {}
     if request.method == "POST":
-        if login_limited():
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+        attempt_keys = login_rate_keys(username)
+        login_window = timedelta(minutes=15)
+        if rate_limit_exceeded(
+            attempt_keys,
+            limit=10,
+            window=login_window,
+            event="login_rate_limited",
+        ):
             flash("Too many login attempts. Try again in 15 minutes.", "error")
             return render_template(
                 "auth.html",
                 mode="login",
-                username_value=request.form.get("username", "").strip(),
+                username_value=username,
                 field_errors={},
             )
 
-        address = request.remote_addr or "unknown"
-        login_attempts[address].append(datetime.now())
-        with database() as c:
-            row = c.execute(
-                "SELECT * FROM users WHERE username=?",
-                (request.form.get("username", "").strip(),),
-            ).fetchone()
-        if row and check_password_hash(
-            row["password"], request.form.get("password", "")
-        ):
-            login_attempts[address].clear()
-            session.clear()
-            session["uid"] = row["id"]
-            session["csrf_token"] = token_hex(32)
+        row = None
+        if len(username) <= 254 and len(password) <= 128:
+            with database() as c:
+                row = c.execute(
+                    """
+                    SELECT id,username,password,role,password_reset_required,auth_version
+                    FROM users WHERE username=?
+                    """,
+                    (username,),
+                ).fetchone()
+        if row and check_password_hash(row["password"], password):
+            clear_login_attempts(attempt_keys)
+            renew_authenticated_session(row["id"], row["auth_version"])
             if row["password_reset_required"]:
                 return redirect(url_for("profile"))
             return redirect(url_for("admin") if row["role"] == "admin" else url_for("index"))
+        rate_limit_exceeded(
+            attempt_keys,
+            limit=10,
+            window=login_window,
+            consume=True,
+            event="login_rate_limited",
+        )
+        security_event("authentication_failed")
         field_errors["password"] = "Incorrect username or password."
         flash("Incorrect username or password.", "error")
     return render_template(
@@ -1911,7 +2127,9 @@ def profile():
                 with database() as c:
                     c.execute(
                         """
-                        UPDATE users SET password=?,password_reset_required=0
+                        UPDATE users
+                        SET password=?,password_reset_required=0,
+                            auth_version=auth_version+1
                         WHERE id=?
                         """,
                         (generate_password_hash(new_password), current_user["id"]),
@@ -1920,6 +2138,11 @@ def profile():
                         "DELETE FROM password_reset_tokens WHERE user_id=?",
                         (current_user["id"],),
                     )
+                    auth_version = c.execute(
+                        "SELECT auth_version FROM users WHERE id=?",
+                        (current_user["id"],),
+                    ).fetchone()["auth_version"]
+                renew_authenticated_session(current_user["id"], auth_version)
                 flash("Your password has been updated.", "success")
                 return redirect(url_for("profile"))
         else:
@@ -1940,13 +2163,16 @@ def reset_token_hash(token):
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-@app.route("/verify-email/<token>")
+@app.route("/verify-email/<token>", methods=["GET", "POST"])
 def verify_email(token):
     if len(token) > 200:
         abort(404)
     token_digest = reset_token_hash(token)
-    now = datetime.now().isoformat()
+    verified_user_id = None
     with database() as c:
+        if request.method == "POST":
+            c.execute("BEGIN IMMEDIATE")
+        now = datetime.now().isoformat()
         verification = c.execute(
             """
             SELECT email_verification_tokens.user_id,
@@ -1958,41 +2184,52 @@ def verify_email(token):
             """,
             (token_digest, now),
         ).fetchone()
+        if (
+            verification
+            and verification["email"].casefold()
+            == (verification["current_email"] or "").casefold()
+            and valid_gmail_address(verification["email"])
+        ):
+            verified_user_id = verification["user_id"]
+            if request.method == "POST":
+                updated = c.execute(
+                    """
+                    UPDATE users SET email_verified=1
+                    WHERE id=? AND email=? COLLATE NOCASE
+                    """,
+                    (verified_user_id, verification["email"]),
+                ).rowcount
+                if updated != 1:
+                    verified_user_id = None
+                else:
+                    c.execute(
+                        """
+                        DELETE FROM email_verification_tokens
+                        WHERE user_id=? AND token_hash=?
+                        """,
+                        (verified_user_id, token_digest),
+                    )
+                    c.execute(
+                        """
+                        UPDATE match_notifications
+                        SET email_status='pending',email_error=NULL
+                        WHERE recipient_user_id=?
+                          AND email_status='skipped_unverified'
+                          AND review_status!='Dismissed'
+                          AND match_score>=?
+                        """,
+                        (verified_user_id, EMAIL_MATCH_THRESHOLD),
+                    )
 
-    if (
-        not verification
-        or verification["email"].casefold()
-        != (verification["current_email"] or "").casefold()
-        or not valid_gmail_address(verification["email"])
-    ):
+    if not verified_user_id:
         flash("This email verification link is invalid or expired.", "error")
         return redirect(url_for("login"))
+    if request.method == "GET":
+        return render_template("verify_email.html", token=token)
 
-    with database() as c:
-        c.execute(
-            """
-            UPDATE users SET email_verified=1
-            WHERE id=? AND email=? COLLATE NOCASE
-            """,
-            (verification["user_id"], verification["email"]),
-        )
-        c.execute(
-            "DELETE FROM email_verification_tokens WHERE user_id=?",
-            (verification["user_id"],),
-        )
-        c.execute(
-            """
-            UPDATE match_notifications
-            SET email_status='pending',email_error=NULL
-            WHERE recipient_user_id=? AND email_status='skipped_unverified'
-              AND review_status!='Dismissed'
-              AND match_score>=?
-            """,
-            (verification["user_id"], EMAIL_MATCH_THRESHOLD),
-        )
     flash("Your Gmail address has been verified.", "success")
     current_user = user()
-    if current_user and current_user["id"] == verification["user_id"]:
+    if current_user and current_user["id"] == verified_user_id:
         return redirect(url_for("profile"))
     return redirect(url_for("login"))
 
@@ -2137,17 +2374,35 @@ def reset_password(token):
             flash("Password and confirmation do not match.", "error")
         else:
             with database() as c:
-                c.execute(
+                c.execute("BEGIN IMMEDIATE")
+                reset_record = c.execute(
                     """
-                    UPDATE users
-                    SET password=?,password_reset_required=0
-                    WHERE id=?
+                    SELECT user_id FROM password_reset_tokens
+                    WHERE token_hash=? AND expires_at>?
                     """,
-                    (generate_password_hash(password), reset_record["user_id"]),
-                )
-                c.execute(
-                    "DELETE FROM password_reset_tokens WHERE user_id=?",
-                    (reset_record["user_id"],),
+                    (token_digest, datetime.now().isoformat()),
+                ).fetchone()
+                if reset_record:
+                    c.execute(
+                        """
+                        UPDATE users
+                        SET password=?,password_reset_required=0,
+                            auth_version=auth_version+1
+                        WHERE id=?
+                        """,
+                        (generate_password_hash(password), reset_record["user_id"]),
+                    )
+                    c.execute(
+                        """
+                        DELETE FROM password_reset_tokens
+                        WHERE user_id=? AND token_hash=?
+                        """,
+                        (reset_record["user_id"], token_digest),
+                    )
+            if not reset_record:
+                return (
+                    render_template("reset_password.html", valid_token=False),
+                    400,
                 )
             flash("Password reset complete. You can now log in.", "success")
             return redirect(url_for("login"))
@@ -2886,11 +3141,7 @@ def admin():
         for claim in claim_rows:
             row = dict(claim)
             proof_path = row["proof_image_path"]
-            row["proof_available"] = bool(
-                proof_path
-                and Path(proof_path).name == proof_path
-                and (CLAIM_PROOF_FOLDER / proof_path).is_file()
-            )
+            row["proof_available"] = claim_proof_file(proof_path) is not None
             claims.append(row)
         users = c.execute(
             """
@@ -3358,7 +3609,8 @@ def admin_reset_student_password(uid):
         c.execute(
             """
             UPDATE users
-            SET password=?,password_reset_required=1
+            SET password=?,password_reset_required=1,
+                auth_version=auth_version+1
             WHERE id=? AND role='student'
             """,
             (generate_password_hash(temporary_password), uid),
@@ -3368,13 +3620,11 @@ def admin_reset_student_password(uid):
             (uid,),
         )
 
-    flash(
-        f"Temporary password for {account['username']}: {temporary_password}. "
-        "Copy it now and share it privately; it is shown only once. "
-        "The student must change it after signing in.",
-        "success",
+    return render_template(
+        "temporary_password.html",
+        username=account["username"],
+        temporary_password=temporary_password,
     )
-    return redirect(url_for("admin"))
 
 
 @app.route("/admin/user/<int:uid>/delete", methods=["POST"])
@@ -3482,11 +3732,7 @@ def review(cid, decision):
             return claim_queue_redirect(claim_filter)
         if decision == "Approved":
             proof_path = claim["proof_image_path"]
-            if (
-                not proof_path
-                or Path(proof_path).name != proof_path
-                or not (CLAIM_PROOF_FOLDER / proof_path).is_file()
-            ):
+            if not claim_proof_file(proof_path):
                 flash("A valid proof photo is required before approving this claim.", "error")
                 return claim_queue_redirect(claim_filter)
             if not pickup_location or len(pickup_location) > 200:
@@ -3726,11 +3972,8 @@ def claim_proof(cid):
     if not claim or not claim["proof_image_path"]:
         abort(404)
 
-    filename = claim["proof_image_path"]
-    if Path(filename).name != filename:
-        abort(404)
-    proof_file = CLAIM_PROOF_FOLDER / filename
-    if not proof_file.is_file():
+    proof_file = claim_proof_file(claim["proof_image_path"])
+    if not proof_file:
         abort(404)
     response = send_file(proof_file, mimetype="image/jpeg", conditional=True, max_age=0)
     response.headers["Cache-Control"] = "private, no-store"

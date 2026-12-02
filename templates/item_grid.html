@@ -55,7 +55,7 @@
       {% if logged_user.role=='admin' %}
       <div class="card-actions">
         <a href="/edit/{{ r.item_id }}">Edit</a>
-        <form method="post" action="/delete/{{ r.item_id }}" onsubmit="return confirm('Delete this item?')">
+        <form method="post" action="/delete/{{ r.item_id }}" data-confirm="Delete this item?">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <button class="btn-secondary" type="submit">Delete</button>
         </form>

@@ -11,6 +11,7 @@ from unittest.mock import patch
 from urllib.parse import urlparse
 
 os.environ["SECRET_KEY"] = "test-only-secret-key-never-use-outside-this-suite-2026"
+os.environ["FLASK_DEBUG"] = "true"
 
 import app as application
 from PIL import Image
@@ -24,10 +25,9 @@ class ApplicationTests(unittest.TestCase):
         application.LEGACY_DATA = Path(self.tempdir.name) / "items.json"
         application.UPLOAD_FOLDER = Path(self.tempdir.name) / "uploads"
         application.CLAIM_PROOF_FOLDER = Path(self.tempdir.name) / "claim-proofs"
-        application.login_attempts.clear()
         application.init()
         application.load()
-        application.app.config.update(TESTING=True)
+        application.app.config.update(TESTING=True, SESSION_COOKIE_SECURE=False)
         self.client = application.app.test_client()
 
     def tearDown(self):
@@ -36,6 +36,16 @@ class ApplicationTests(unittest.TestCase):
     def csrf(self):
         with self.client.session_transaction() as session:
             return session.setdefault("csrf_token", "test-csrf")
+
+    def assume_user(self, user_id):
+        with application.database() as connection:
+            auth_version = connection.execute(
+                "SELECT auth_version FROM users WHERE id=?",
+                (user_id,),
+            ).fetchone()["auth_version"]
+        with self.client.session_transaction() as session:
+            session["uid"] = user_id
+            session["auth_version"] = auth_version
 
     def register(
         self,
@@ -164,10 +174,180 @@ class ApplicationTests(unittest.TestCase):
                 "SELECT contact FROM users WHERE username='student'"
             ).fetchone()["contact"]
         self.assertEqual(contact, "+639171234567")
+        previous_csrf = self.csrf()
+        with self.client.session_transaction() as session:
+            session["pre_login_marker"] = "must be discarded"
         response = self.login()
         self.assertEqual(response.status_code, 302)
-        response = self.client.get("/admin")
+        with self.client.session_transaction() as session:
+            self.assertNotIn("pre_login_marker", session)
+            self.assertNotEqual(session["csrf_token"], previous_csrf)
+            self.assertTrue(session["_permanent"])
+            self.assertIn("auth_version", session)
+        with self.assertLogs(application.app.logger, level="WARNING") as logs:
+            response = self.client.get("/admin")
         self.assertEqual(response.status_code, 403)
+        self.assertIn("authorization_denied", "\n".join(logs.output))
+        self.assertNotIn("student", "\n".join(logs.output))
+
+    def test_login_throttle_is_shared_and_does_not_store_identifiers(self):
+        self.register()
+        second_client = application.app.test_client()
+        with self.assertLogs(application.app.logger, level="INFO") as captured:
+            self.login(password="SensitiveLoginPassword123")
+            for _ in range(9):
+                self.login(password="IncorrectPassword123")
+        log_output = "\n".join(captured.output)
+        self.assertNotIn("SensitiveLoginPassword123", log_output)
+        self.assertNotIn("student", log_output)
+
+        with application.database() as connection:
+            keys = connection.execute(
+                "SELECT scope_hash FROM login_attempts"
+            ).fetchall()
+        self.assertEqual(len(keys), 2)
+        self.assertTrue(
+            all(
+                "student" not in row["scope_hash"]
+                and "127.0.0.1" not in row["scope_hash"]
+                for row in keys
+            )
+        )
+
+        second_client.get("/login")
+        with second_client.session_transaction() as session:
+            csrf_token = session["csrf_token"]
+        response = second_client.post(
+            "/login",
+            data={
+                "csrf_token": csrf_token,
+                "username": "student",
+                "password": "StrongPass123",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"Too many login attempts", response.data)
+
+    def test_public_pages_do_not_expose_another_users_private_values(self):
+        self.register("owner", email="owner@example.edu")
+        self.login("owner")
+        self.add_item("PRIVATE001")
+        with application.database() as connection:
+            owner = connection.execute(
+                "SELECT password,email,contact FROM users WHERE username='owner'"
+            ).fetchone()
+            password_hash = owner["password"]
+            private_email = owner["email"].encode("utf-8")
+            private_contact = owner["contact"].encode("utf-8")
+        self.client.post("/logout", data={"csrf_token": self.csrf()})
+
+        self.register("visitor", email="visitor@example.edu")
+        self.login("visitor")
+        dashboard = self.client.get("/")
+        detail = self.client.get("/item/PRIVATE001")
+        for response in (dashboard, detail):
+            self.assertNotIn(password_hash.encode("utf-8"), response.data)
+            self.assertNotIn(private_email, response.data)
+            self.assertNotIn(private_contact, response.data)
+
+    def test_security_headers_and_session_cookie_flags(self):
+        self.assertTrue(application.app.config["SESSION_COOKIE_HTTPONLY"])
+        self.assertEqual(application.app.config["SESSION_COOKIE_SAMESITE"], "Lax")
+        response = self.client.get("/")
+        self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(response.headers["X-Frame-Options"], "DENY")
+        self.assertEqual(response.headers["Referrer-Policy"], "no-referrer")
+        self.assertIn("frame-ancestors 'none'", response.headers["Content-Security-Policy"])
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+
+        environment = os.environ.copy()
+        environment["SECRET_KEY"] = "test-only-secret-key-never-use-outside-this-suite-2026"
+        environment["FLASK_DEBUG"] = "false"
+        environment.pop("SESSION_COOKIE_SECURE", None)
+        environment["CAMPUS_DB_PATH"] = str(
+            Path(self.tempdir.name) / "secure-cookie-default.db"
+        )
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import app; print(app.app.config['SESSION_COOKIE_SECURE'])",
+            ],
+            cwd=Path(application.__file__).parent,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.strip().endswith("True"))
+        environment["SESSION_COOKIE_SECURE"] = "false"
+        rejected = subprocess.run(
+            [sys.executable, "-c", "import app"],
+            cwd=Path(application.__file__).parent,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("SESSION_COOKIE_SECURE must be true", rejected.stderr)
+
+    def test_authenticated_cookie_has_secure_http_only_and_samesite_flags(self):
+        self.register("securecookie")
+        with patch.dict(application.app.config, {"SESSION_COOKIE_SECURE": True}):
+            secure_client = application.app.test_client()
+            secure_client.get("/login", base_url="https://localhost")
+            with secure_client.session_transaction(
+                base_url="https://localhost"
+            ) as session:
+                csrf_token = session["csrf_token"]
+            response = secure_client.post(
+                "/login",
+                base_url="https://localhost",
+                data={
+                    "csrf_token": csrf_token,
+                    "username": "securecookie",
+                    "password": "StrongPass123",
+                },
+            )
+        self.assertEqual(response.status_code, 302)
+        cookie = response.headers["Set-Cookie"]
+        self.assertIn("Secure", cookie)
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Lax", cookie)
+
+    def test_password_change_revokes_other_sessions(self):
+        self.register()
+        self.login()
+        other_client = application.app.test_client()
+        other_client.get("/login")
+        with other_client.session_transaction() as session:
+            other_csrf = session["csrf_token"]
+        second_login = other_client.post(
+            "/login",
+            data={
+                "csrf_token": other_csrf,
+                "username": "student",
+                "password": "StrongPass123",
+            },
+        )
+        self.assertEqual(second_login.status_code, 302)
+
+        changed = self.client.post(
+            "/profile",
+            data={
+                "csrf_token": self.csrf(),
+                "action": "change_password",
+                "current_password": "StrongPass123",
+                "new_password": "ChangedPassword123",
+                "confirm_password": "ChangedPassword123",
+            },
+        )
+        self.assertEqual(changed.status_code, 302)
+        private_page = other_client.get("/notifications")
+        self.assertEqual(private_page.status_code, 302)
+        self.assertTrue(private_page.location.endswith("/login"))
 
     def test_admin_password_environment_overrides_existing_account(self):
         configured_password = "ConfiguredAdminPass123"
@@ -521,7 +701,25 @@ class ApplicationTests(unittest.TestCase):
             ).fetchone()["token_hash"]
         self.assertEqual(stored_hash, application.reset_token_hash(token))
 
-        verified = self.client.get(urlparse(verification_url).path)
+        verification_path = urlparse(verification_url).path
+        confirmation = self.client.get(verification_path)
+        self.assertEqual(confirmation.status_code, 200)
+        self.assertIn(b"Opening the link alone does not change your account", confirmation.data)
+        with application.database() as connection:
+            user_row = connection.execute(
+                "SELECT email_verified FROM users WHERE username='lostowner'"
+            ).fetchone()
+            email_status = connection.execute(
+                "SELECT email_status FROM match_notifications"
+            ).fetchone()["email_status"]
+        self.assertEqual(user_row["email_verified"], 0)
+        self.assertEqual(email_status, "skipped_unverified")
+        rejected_post = self.client.post(verification_path)
+        self.assertEqual(rejected_post.status_code, 400)
+        verified = self.client.post(
+            verification_path,
+            data={"csrf_token": self.csrf()},
+        )
         self.assertEqual(verified.status_code, 302)
         with application.database() as connection:
             user_row = connection.execute(
@@ -876,12 +1074,19 @@ class ApplicationTests(unittest.TestCase):
                 "Pending",
             )
             with application.database() as connection:
-                self.assertEqual(
-                    connection.execute(
-                        "SELECT user_type FROM users WHERE id=1"
-                    ).fetchone()["user_type"],
-                    "Student",
-                )
+                migrated_user = connection.execute(
+                    """
+                    SELECT user_type,password,auth_version FROM users WHERE id=1
+                    """
+                ).fetchone()
+                self.assertEqual(migrated_user["user_type"], "Student")
+                self.assertEqual(migrated_user["password"], "hash")
+                self.assertEqual(migrated_user["auth_version"], 1)
+            with self.client.session_transaction() as session:
+                session["uid"] = 1
+            stale_session = self.client.get("/profile")
+            self.assertEqual(stale_session.status_code, 302)
+            self.assertTrue(stale_session.location.endswith("/login"))
         finally:
             application.DB = original_db
             application.load()
@@ -1122,8 +1327,7 @@ class ApplicationTests(unittest.TestCase):
             ).fetchone()["id"]
         self.assertTrue(check_password_hash(student_hash, "NewPass1"))
 
-        with self.client.session_transaction() as session:
-            session["uid"] = admin_id
+        self.assume_user(admin_id)
         admin_profile = self.client.get("/profile")
         self.assertEqual(admin_profile.status_code, 200)
         self.assertIn(b"Administrator", admin_profile.data)
@@ -1365,16 +1569,20 @@ class ApplicationTests(unittest.TestCase):
             f"/admin/user/{student_id}/reset-password",
             data={"csrf_token": "admin-reset-token"},
         )
-        self.assertEqual(response.status_code, 302)
-        self.assertTrue(response.location.endswith("/admin"))
-        self.assertNotIn("#", response.location)
-        dashboard = self.client.get("/admin")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
         temporary_password_match = re.search(
-            rb"Temporary password for student: ([A-Za-z0-9_-]+)\.",
-            dashboard.data,
+            rb"Temporary password:</strong> <code>([A-Za-z0-9_-]+)</code>",
+            response.data,
         )
         self.assertIsNotNone(temporary_password_match)
         temporary_password = temporary_password_match.group(1).decode("ascii")
+        self.assertNotIn(
+            temporary_password,
+            response.headers.get("Set-Cookie", ""),
+        )
+        dashboard = self.client.get("/admin")
+        self.assertNotIn(temporary_password.encode("ascii"), dashboard.data)
         with application.database() as connection:
             required = connection.execute(
                 "SELECT password_reset_required FROM users WHERE id=?",
@@ -2055,8 +2263,21 @@ class ApplicationTests(unittest.TestCase):
             403,
         )
 
-        with self.client.session_transaction() as session:
-            session["uid"] = admin_id
+        self.assume_user(admin_id)
+        with application.database() as connection:
+            connection.execute(
+                "UPDATE claims SET proof_image_path='../outside.jpg' WHERE id=?",
+                (claim["id"],),
+            )
+        self.assertEqual(
+            self.client.get(f"/admin/claim/{claim['id']}/proof").status_code,
+            404,
+        )
+        with application.database() as connection:
+            connection.execute(
+                "UPDATE claims SET proof_image_path=? WHERE id=?",
+                (claim["proof_image_path"], claim["id"]),
+            )
         proof_response = self.client.get(f"/admin/claim/{claim['id']}/proof")
         self.assertEqual(proof_response.status_code, 200)
         self.assertEqual(proof_response.mimetype, "image/jpeg")

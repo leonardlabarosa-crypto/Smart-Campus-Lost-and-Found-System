@@ -32,7 +32,7 @@
           </form>
         {% endif %}
         {% if counts['total_count'] %}
-          <form method="post" action="{{ url_for('clear_all_notifications') }}" onsubmit="return confirm('Clear all your notifications? This cannot be undone.')">
+          <form method="post" action="{{ url_for('clear_all_notifications') }}" data-confirm="Clear all your notifications? This cannot be undone.">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <input type="hidden" name="filter" value="{{ current_filter }}">
             <button class="notification-clear-all" type="submit">Clear all</button>

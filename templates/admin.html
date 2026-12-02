@@ -48,11 +48,11 @@
         <div class="claim-sub">{{ r['status'] }} · {{ r['category'] }} · {{ r['location'] }}</div>
         <div class="claim-actions">
           <a class="button btn-secondary" href="{{ url_for('item_detail', iid=r['item_id']) }}">View details</a>
-          <form method="post" action="{{ url_for('review_report', iid=r['item_id'], decision='approve') }}" onsubmit="return confirm('Approve and publish this report?')">
+          <form method="post" action="{{ url_for('review_report', iid=r['item_id'], decision='approve') }}" data-confirm="Approve and publish this report?">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <button type="submit">Approve and publish</button>
           </form>
-          <form method="post" action="{{ url_for('review_report', iid=r['item_id'], decision='reject') }}" onsubmit="return confirm('Reject this report? It will remain hidden from students.')">
+          <form method="post" action="{{ url_for('review_report', iid=r['item_id'], decision='reject') }}" data-confirm="Reject this report? It will remain hidden from students.">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <button class="btn-danger" type="submit">Reject</button>
           </form>
@@ -135,7 +135,7 @@
         <div class="claim-sub">Submitted by account {{ handoff['finder_username'] }}</div>
         <div class="claim-actions">
           <a class="button btn-secondary" href="{{ url_for('item_detail', iid=handoff['item_id']) }}">View item</a>
-          <form method="post" action="{{ url_for('delete', iid=handoff['item_id']) }}" onsubmit="return confirm('Has the item been picked up? This permanently deletes the item report and handoff details.')">
+          <form method="post" action="{{ url_for('delete', iid=handoff['item_id']) }}" data-confirm="Has the item been picked up? This permanently deletes the item report and handoff details.">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <input type="hidden" name="return_to" value="found-handoffs">
             <button class="btn-danger" type="submit">Delete after pickup</button>
@@ -193,7 +193,7 @@
         {% if c['item_name'] is none %}
           <div class="claim-actions">
             <p class="claim-warning">The item report for this claim no longer exists. This request cannot be approved or marked collected.</p>
-            <form method="post" action="{{ url_for('clear_orphaned_claim', cid=c['id']) }}" onsubmit="return confirm('Remove this stale claim request?')">
+            <form method="post" action="{{ url_for('clear_orphaned_claim', cid=c['id']) }}" data-confirm="Remove this stale claim request?">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <input type="hidden" name="claim_status" value="{{ claim_filter }}">
               <button class="btn-danger" type="submit">Remove stale request</button>
@@ -202,7 +202,7 @@
         {% elif c['status']=='Pending' %}
           <div class="claim-actions">
             {% if c['proof_available'] %}
-              <form class="claim-approval-form" method="post" action="/admin/claim/{{ c['id'] }}/Approved" onsubmit="return confirm('Approve this claim and close other pending requests for the item?')">
+              <form class="claim-approval-form" method="post" action="/admin/claim/{{ c['id'] }}/Approved" data-confirm="Approve this claim and close other pending requests for the item?">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="claim_status" value="{{ claim_filter }}">
                 <div><label for="pickup-location-{{ c['id'] }}">Pickup location if approved</label><input id="pickup-location-{{ c['id'] }}" name="pickup_location" maxlength="200" placeholder="e.g. Campus security desk" required></div>
@@ -211,14 +211,14 @@
             {% else %}
               <p class="claim-warning">Proof is missing on this older request. Reject it and ask the student to resubmit with a proof photo.</p>
             {% endif %}
-            <form class="claim-reject-form" method="post" action="/admin/claim/{{ c['id'] }}/Rejected" onsubmit="return confirm('Reject this claim request?')"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="claim_status" value="{{ claim_filter }}"><button class="btn-secondary" type="submit">Reject</button></form>
+            <form class="claim-reject-form" method="post" action="/admin/claim/{{ c['id'] }}/Rejected" data-confirm="Reject this claim request?"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="claim_status" value="{{ claim_filter }}"><button class="btn-secondary" type="submit">Reject</button></form>
           </div>
         {% elif c['status']=='Rejected' %}
           <div class="claim-actions">
             {% if c['item_status']=='Found' %}
               <span class="claim-sub">This rejection applies only to this request. The item remains available for other students to claim.</span>
             {% endif %}
-            <form method="post" action="{{ url_for('delete_rejected_claim', cid=c['id']) }}" onsubmit="return confirm('Delete this rejected claim request and its proof photo? The item report will remain.')">
+            <form method="post" action="{{ url_for('delete_rejected_claim', cid=c['id']) }}" data-confirm="Delete this rejected claim request and its proof photo? The item report will remain.">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <input type="hidden" name="claim_status" value="{{ claim_filter }}">
               <button class="btn-danger" type="submit">Delete rejected claim</button>
@@ -229,13 +229,13 @@
           <div class="claim-actions">
             {% if c['collected_at'] %}
               <p class="claim-sub">Collected by owner on {{ c['collected_at'] }}.</p>
-              <form method="post" action="{{ url_for('delete_collected_claim_item', cid=c['id']) }}" onsubmit="return confirm('Delete this collected item report and its claim history? This cannot be undone.')">
+              <form method="post" action="{{ url_for('delete_collected_claim_item', cid=c['id']) }}" data-confirm="Delete this collected item report and its claim history? This cannot be undone.">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="claim_status" value="{{ claim_filter }}">
                 <button class="btn-danger" type="submit">Delete collected item</button>
               </form>
             {% else %}
-              <form method="post" action="{{ url_for('mark_claim_collected', cid=c['id']) }}" onsubmit="return confirm('Confirm the owner has picked up this item?')">
+              <form method="post" action="{{ url_for('mark_claim_collected', cid=c['id']) }}" data-confirm="Confirm the owner has picked up this item?">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="claim_status" value="{{ claim_filter }}">
                 <button class="btn-secondary" type="submit">Mark as collected</button>
@@ -285,12 +285,12 @@
                     </form>
                   {% endif %}
                   {% if r['moderation_status'] == 'Approved' and r['status'] != 'Claimed' %}
-                    <form method="post" action="{{ url_for('mark_claimed', iid=r['item_id']) }}" style="margin:8px 0 0" onsubmit="return confirm('Mark this item as claimed and close pending claims?')">
+                    <form method="post" action="{{ url_for('mark_claimed', iid=r['item_id']) }}" style="margin:8px 0 0" data-confirm="Mark this item as claimed and close pending claims?">
                       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                       <button class="btn-secondary" type="submit">Mark as claimed</button>
                     </form>
                   {% endif %}
-                  <form method="post" action="{{ url_for('delete', iid=r['item_id']) }}" style="margin:8px 0 0" onsubmit="return confirm('Delete this report? This cannot be undone.')">
+                  <form method="post" action="{{ url_for('delete', iid=r['item_id']) }}" style="margin:8px 0 0" data-confirm="Delete this report? This cannot be undone.">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <button class="btn-danger" type="submit">Delete report</button>
                   </form>
@@ -329,12 +329,12 @@
             <td><span class="user-avatar">{{ account['username'][:1]|upper }}</span>{{ account['username'] }}{% if account['password_reset_required'] %}<div class="reporter-label">Password change required</div>{% endif %}</td>
             <td>{{ account['email'] or 'Not added' }}</td>
             <td>{{ 'Administrator' if account['role']=='admin' else account['user_type'] }}</td>
-            <td>{% if account['role']=='student' %}<form method="post" action="{{ url_for('admin_reset_student_password', uid=account['id']) }}" onsubmit="return confirm('Issue a new temporary password? This replaces the current password.')"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="btn-secondary" type="submit">Issue temporary password</button></form>{% else %}<span class="item-meta">Use email recovery</span>{% endif %}</td>
+            <td>{% if account['role']=='student' %}<form method="post" action="{{ url_for('admin_reset_student_password', uid=account['id']) }}" data-confirm="Issue a new temporary password? This replaces the current password."><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="btn-secondary" type="submit">Issue temporary password</button></form>{% else %}<span class="item-meta">Use email recovery</span>{% endif %}</td>
             <td>
               {% if account['id'] == current_user.id %}
                 <span class="item-meta">Signed-in account</span>
               {% else %}
-                <form method="post" action="{{ url_for('admin_delete_user', uid=account['id']) }}" onsubmit="return confirm('Remove this account and permanently delete its reports and claims? This cannot be undone.')">
+                <form method="post" action="{{ url_for('admin_delete_user', uid=account['id']) }}" data-confirm="Remove this account and permanently delete its reports and claims? This cannot be undone.">
                   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                   <button class="btn-danger" type="submit">Remove account</button>
                 </form>
